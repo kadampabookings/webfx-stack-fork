@@ -74,7 +74,55 @@ public final class ClientRuntime implements AutoCloseable {
      * @throws IllegalStateException when the process is not in a state where a probe is meaningful; the
      *                               message says which of the three steps above failed and what to do
      */
+    /**
+     * Held open across commands by the REPL, or null when every command closes its own.
+     *
+     * <p>Measured before it was built, because the commit that introduced the REPL claimed the boot was the
+     * expensive part and was wrong: a full boot is 0.14s, and a boot plus a connection plus a REFUSED probe
+     * — one the server does no database work for — is 0.62s. Connecting is most of what a command spends.
+     */
+    private static ClientRuntime pinned;
+    private static boolean pinning;
+
+    /** Asks the next connection to be kept open for later commands. The REPL's, and nothing else's. */
+    public static void startReusingConnections() {
+        pinning = true;
+    }
+
+    /** Stops reusing, and closes what was held. Safe to call when nothing was ever pinned. */
+    public static void stopReusingConnections() {
+        pinning = false;
+        ClientRuntime held = pinned;
+        pinned = null;
+        if (held != null)
+            held.close();
+    }
+
     public static ClientRuntime connect(ServerEndpoint endpoint, Object dataSourceId, long connectTimeoutMillis) {
+        if (pinned != null) {
+            // THE ENDPOINT IS CHECKED, not assumed. BusService.bus() is a singleton, so a held-open
+            // connection answers for whatever host it was opened to — and a command naming a different one
+            // would be served by the old connection while reporting the new name. That is the shape of
+            // every confusion this tool has had: a number that is real and a heading that is not.
+            if (!pinned.endpoint.equals(endpoint))
+                throw new IllegalStateException(
+                    "This session is connected to " + pinned.endpoint.describe() + " and this command asks"
+                    + " for " + endpoint.describe() + ". One session talks to one server, as one run does:"
+                    + " leave and start another rather than have an answer from one host reported under the"
+                    + " name of the other.");
+            // A signout closes the bus server-side, so what was held may no longer be open. Reconnect
+            // rather than hand back something that will fail on its first call.
+            if (pinned.bus != null && pinned.bus.isOpen())
+                return pinned;
+            pinned = null;
+        }
+        ClientRuntime runtime = connectNow(endpoint, dataSourceId, connectTimeoutMillis);
+        if (pinning)
+            pinned = runtime;
+        return runtime;
+    }
+
+    private static ClientRuntime connectNow(ServerEndpoint endpoint, Object dataSourceId, long connectTimeoutMillis) {
         String configurationProblem = configurationProblem(endpoint);
         if (configurationProblem != null)
             throw new IllegalStateException(configurationProblem);
@@ -151,6 +199,10 @@ public final class ClientRuntime implements AutoCloseable {
 
     @Override
     public void close() {
+        // While this one is held open for the session, a command's try-with-resources must not end it:
+        // the REPL closes it once, on the way out. Every command's code is unchanged and unaware.
+        if (this == pinned)
+            return;
         try {
             if (bus != null && bus.isOpen())
                 bus.close();
