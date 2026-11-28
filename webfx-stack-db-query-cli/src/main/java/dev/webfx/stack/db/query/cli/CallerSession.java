@@ -45,8 +45,23 @@ public final class CallerSession {
 
     private final String username;
     private final Audience requestedAudience;
+    /**
+     * The token this session was RESTORED from, or null when it was minted in this run.
+     *
+     * <p>Kept because {@link #token()} reads the live client state, and between restoring a token and
+     * asking what it is there is a round trip to the server. A run that found nothing there refused with
+     * "the token does not say which audience it was minted for" — a sentence about the server, produced by
+     * a client that was holding nothing to read. The cached token has just been verified by that same
+     * round trip, so falling back to it answers from the thing the run is actually presenting.
+     */
+    private final String restoredToken;
 
     private CallerSession(String username, Audience requestedAudience) {
+        this(username, requestedAudience, null);
+    }
+
+    private CallerSession(String username, Audience requestedAudience, String restoredToken) {
+        this.restoredToken = restoredToken;
         this.username = username;
         this.requestedAudience = requestedAudience;
     }
@@ -61,7 +76,8 @@ public final class CallerSession {
 
     /** The token the server minted for this session, or null before one has arrived. Never printed. */
     public String token() {
-        return ClientSideStateSession.getInstance().getUserToken();
+        String live = ClientSideStateSession.getInstance().getUserToken();
+        return live != null ? live : restoredToken;
     }
 
     /** The caller the client session believes it is — a principal object, whose {@code toString} is safe. */
@@ -198,6 +214,40 @@ public final class CallerSession {
      * <p>Exists because WHEN that is captured decides whether a fast push is seen at all. See the overload
      * below.
      */
+    /**
+     * Forgets any session this process inherited, so a run that means to be nobody IS nobody.
+     *
+     * <h3>Why a run could inherit one at all</h3>
+     *
+     * <p>There are TWO session stores and only one of them was being declined. This tool's own cache, in
+     * the configuration directory at mode 600, is not opened by an anonymous run — that much was true, and
+     * the comment saying so was written as if it settled the matter. It did not. The WebFX client keeps a
+     * SECOND copy: {@code LocalStorageSessionStore} serialises every session attribute, {@code userToken}
+     * included, into {@code ~/.webfx/apps/<app>/internalStorage/localStorage.properties}, and
+     * {@code ClientSideStateSession} reloads it in its own constructor — before any command's code runs,
+     * through a store this tool never mentions.
+     *
+     * <p>So an anonymous probe on a machine where somebody had signed in answered AS THAT CALLER:
+     * {@code persons-without-session} returned 3,670, one organisation's scoped Person count, printed
+     * under a line reading "caller anonymous". The numbers were real; the identity in the heading was not.
+     *
+     * <h3>Local only — this is not a logout</h3>
+     *
+     * <p>The token and the user id are cleared in THIS process and nothing is sent. Announcing a logout
+     * would be the obvious way to be sure, and it would end the session a person left cached on their own
+     * machine because a measurement wanted to be anonymous for a second. A tool that takes readings must
+     * not sign its operator out to take one.
+     *
+     * <p>It does not undo the persistence, which is the other half of the same finding and needs the store
+     * replaced rather than emptied: a token at rest in a world-readable file is still that, whoever reads
+     * it next.
+     */
+    public static void forgetInheritedSession() {
+        ClientSideStateSession session = ClientSideStateSession.getInstance();
+        session.changeUserToken(null, false);
+        session.changeUserId(null, false, false);
+    }
+
     public static String currentToken() {
         return ClientSideStateSession.getInstance().getUserToken();
     }
@@ -305,7 +355,7 @@ public final class CallerSession {
         ClientSideStateSession.getInstance().changeUserToken(entry.token(), false);
         ClientRuntime.await(AuthenticationService.verifyAuthenticated(), timeoutMillis,
                             "Checking the cached session for " + entry.username());
-        return new CallerSession(entry.username(), entry.audience());
+        return new CallerSession(entry.username(), entry.audience(), entry.token());
     }
 
     /**
