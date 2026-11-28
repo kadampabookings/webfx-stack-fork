@@ -9,8 +9,10 @@ module webfx.stack.db.query.cli {
     requires webfx.platform.ast;
     requires webfx.platform.ast.json.plugin;
     requires webfx.platform.async;
+    requires webfx.platform.boot;
     requires webfx.platform.conf;
     requires webfx.platform.scheduler;
+    requires webfx.platform.service;
     requires webfx.platform.uischeduler;
     requires webfx.stack.authn;
     requires webfx.stack.authn.buscall;
@@ -21,6 +23,7 @@ module webfx.stack.db.query.cli {
     requires webfx.stack.db.query;
     requires webfx.stack.db.query.remote;
     requires webfx.stack.push;
+    requires webfx.stack.session;
     requires webfx.stack.session.state;
     requires webfx.stack.session.state.client;
 
@@ -31,6 +34,7 @@ module webfx.stack.db.query.cli {
     uses dev.webfx.stack.db.query.spi.QueryServiceProvider;
 
     // Provided services
+    provides dev.webfx.platform.boot.spi.ApplicationModuleBooter with dev.webfx.stack.db.query.cli.EphemeralSessionModuleBooter;
     provides dev.webfx.platform.uischeduler.spi.UiSchedulerProvider with dev.webfx.stack.db.query.cli.HeadlessUiSchedulerProvider;
 
 }
