@@ -53,6 +53,18 @@ public final class ResultPrinter {
         out.println("(" + rows + " row" + (rows == 1 ? "" : "s")
                     + (offset > 0 ? ", from offset " + offset : "")
                     + " — a row count is NOT a count; run the count form for that)");
+        // WHAT THE UNNAMED COLUMNS ARE. Said once, under the table, because the alternative is an operator
+        // counting the columns they asked for, finding more, and wondering what the tool added. It added
+        // nothing: Modality's DQL prepends each entity's id to the select list, and this path carries no
+        // column names, so the headings are this class's own invention.
+        //
+        // They are NOT hidden, and that is the deliberate half. Knowing which columns were asked for means
+        // parsing DQL, which this module has no compiler for, and dropping a column on a guess is the same
+        // failure as reading a count from the wrong one: output that looks right and is not.
+        if (!result.hasColumnNames())
+            out.println("(the server named no columns, so these headings are positions. Modality's DQL"
+                        + " prepends each entity's id to the select list, so a query for two fields can"
+                        + " come back with four columns — nothing here was added by this tool.)");
     }
 
     private static String row(String[] cells, int[] widths) {

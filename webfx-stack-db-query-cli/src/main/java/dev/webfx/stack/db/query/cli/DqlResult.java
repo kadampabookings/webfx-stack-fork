@@ -26,6 +26,17 @@ public record DqlResult(QueryResult queryResult) {
     /** The alias every probe's count statement is written with, and the only way the count column is found. */
     public static final String COUNT_ALIAS = "n";
 
+    /**
+     * Whether the server named the columns at all.
+     *
+     * <p>Over this path it does not: {@code getColumnNames()} is null, which is why a table of results is
+     * headed {@code col0 col1 …}. Worth asking rather than inferring from a heading, because the headings
+     * are this class's invention and the absence is the server's.
+     */
+    public boolean hasColumnNames() {
+        return queryResult != null && queryResult.getColumnNames() != null;
+    }
+
     public String columnName(int columnIndex) {
         String[] names = queryResult == null ? null : queryResult.getColumnNames();
         return names == null || columnIndex >= names.length ? "col" + columnIndex : names[columnIndex];
