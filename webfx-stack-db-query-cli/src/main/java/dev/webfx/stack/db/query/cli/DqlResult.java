@@ -12,7 +12,17 @@ import dev.webfx.stack.db.query.QueryResult;
  *
  * @author Claude Code
  */
-public record DqlResult(QueryResult queryResult) {
+public record DqlResult(QueryResult queryResult, String[] derivedColumnNames) {
+
+    /** A result whose columns nothing has named. */
+    public DqlResult(QueryResult queryResult) {
+        this(queryResult, null);
+    }
+
+    /** Whether the headings were worked out here, by compiling the statement — see {@link DqlColumnNames}. */
+    public boolean hasDerivedColumnNames() {
+        return derivedColumnNames != null;
+    }
 
     /** How many rows came back. For a row probe this is bounded by {@code --limit}; see {@link #count()}. */
     public int rowCount() {
@@ -39,7 +49,13 @@ public record DqlResult(QueryResult queryResult) {
 
     public String columnName(int columnIndex) {
         String[] names = queryResult == null ? null : queryResult.getColumnNames();
-        return names == null || columnIndex >= names.length ? "col" + columnIndex : names[columnIndex];
+        if (names != null && columnIndex < names.length)
+            return names[columnIndex];
+        // Then what compiling the statement here worked out, which is only ever set when the mapping
+        // accounted for exactly the columns that came back.
+        if (derivedColumnNames != null && columnIndex < derivedColumnNames.length)
+            return derivedColumnNames[columnIndex];
+        return "col" + columnIndex;
     }
 
     public Object value(int rowIndex, int columnIndex) {

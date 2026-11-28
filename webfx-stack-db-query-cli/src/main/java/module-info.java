@@ -22,6 +22,9 @@ module webfx.stack.db.query.cli {
     requires webfx.stack.db.datasource;
     requires webfx.stack.db.query;
     requires webfx.stack.db.query.remote;
+    requires webfx.stack.orm.datasourcemodel.service;
+    requires webfx.stack.orm.domainmodel;
+    requires webfx.stack.orm.dql;
     requires webfx.stack.push;
     requires webfx.stack.session;
     requires webfx.stack.session.state;

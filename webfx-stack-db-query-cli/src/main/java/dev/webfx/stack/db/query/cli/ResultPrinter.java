@@ -61,7 +61,12 @@ public final class ResultPrinter {
         // They are NOT hidden, and that is the deliberate half. Knowing which columns were asked for means
         // parsing DQL, which this module has no compiler for, and dropping a column on a guess is the same
         // failure as reading a count from the wrong one: output that looks right and is not.
-        if (!result.hasColumnNames())
+        if (!result.hasColumnNames() && result.hasDerivedColumnNames())
+            out.println("(the server names no columns; these headings were worked out by compiling the"
+                        + " statement here, and are used only because the compiled mapping accounted for"
+                        + " exactly these columns. The id columns are DQL's own — it prepends each"
+                        + " entity's id to the select list.)");
+        else if (!result.hasColumnNames())
             out.println("(the server named no columns, so these headings are positions. Modality's DQL"
                         + " prepends each entity's id to the select list, so a query for two fields can"
                         + " come back with four columns — nothing here was added by this tool.)");

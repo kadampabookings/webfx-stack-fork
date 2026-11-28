@@ -1,6 +1,7 @@
 package dev.webfx.stack.db.query.cli;
 
 import dev.webfx.stack.db.query.QueryArgument;
+import dev.webfx.stack.db.query.QueryResult;
 import dev.webfx.stack.db.query.QueryService;
 
 /**
@@ -71,8 +72,13 @@ public final class DqlRunner {
         String refusal = ClientPath.refusalFor(argument);
         if (refusal != null)
             throw new IllegalArgumentException(refusal);
-        return new DqlResult(ClientRuntime.await(QueryService.executeQuery(argument), timeoutMillis,
-                                                 "The query"));
+        QueryResult queryResult = ClientRuntime.await(QueryService.executeQuery(argument), timeoutMillis,
+                                                      "The query");
+        // Named from the statement, and only when the compiled mapping accounts for exactly the columns
+        // that came back. See DqlColumnNames: this compilation is not the server's, so agreeing about the
+        // shape is the whole licence to put words above the data.
+        return new DqlResult(queryResult, DqlColumnNames.forStatement(
+            dataSourceId, statement, queryResult == null ? 0 : queryResult.getColumnCount()));
     }
 
     /** Runs a statement with the server paging it. */
