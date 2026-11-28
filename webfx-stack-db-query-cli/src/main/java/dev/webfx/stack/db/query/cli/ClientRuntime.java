@@ -89,6 +89,18 @@ public final class ClientRuntime implements AutoCloseable {
         pinning = true;
     }
 
+    /**
+     * The server this session is held to, or null when nothing is connected yet.
+     *
+     * <p>For a command that wants to refuse EARLY what {@link #connect} would refuse later. The refusal
+     * there is correct and well worded, but it arrives on the first thing the operator types after the
+     * step that was really wrong — and in a session that switches identity, the step that was wrong is the
+     * switch, not the probe that followed it.
+     */
+    public static ServerEndpoint pinnedEndpoint() {
+        return pinned == null ? null : pinned.endpoint;
+    }
+
     /** Stops reusing, and closes what was held. Safe to call when nothing was ever pinned. */
     public static void stopReusingConnections() {
         pinning = false;
