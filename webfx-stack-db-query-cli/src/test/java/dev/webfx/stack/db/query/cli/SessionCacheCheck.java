@@ -180,7 +180,23 @@ public class SessionCacheCheck {
         check("and NOTHING is presented until somebody chooses", cache.load(NOW) == null);
         check("the choice is still offered", cache.slots(NOW).size() == 1);
 
+        section("Signing out of a slot you were NOT using leaves you exactly where you were");
+        // The other half of the rule above, and the half that was missing: the first version of this check
+        // only ever cleared the CURRENT slot, so nothing contradicted a sign-out message that announced
+        // "NOBODY is current" whatever had been cleared. On staging it announced it while the operator was
+        // still signed in as somebody else.
+        cache.store("org-1", operator);
+        cache.store("booker", member);
+        cache.makeCurrent("org-1");
+        cache.clear("booker");
+        check("the slot signed out of is gone", cache.load(NOW, "booker") == null);
+        check("and you are STILL the one you were", "operator-token".equals(cache.load(NOW).token()));
+        check("which the listing agrees with",
+              cache.slots(NOW).stream().anyMatch(SessionCache.Slot::current));
+        cache.clear("org-1");
+
         section("The last slot out deletes the file");
+        cache.store("booker", member);
         cache.clear("booker");
         check("no empty credential file is left behind", !Files.exists(cache.file()));
 
