@@ -97,9 +97,10 @@ public final class DqlRunner {
         String alreadyPaged = existingPagingClause(statement);
         if (alreadyPaged != null)
             throw new IllegalArgumentException(
-                "This statement already ends with its own '" + alreadyPaged + "' clause, so the tool will not"
-                + " add another: two of them is a statement nobody wrote, and honouring one of them silently"
-                + " would make a paged result look complete. Remove it, or run it with -c as written.");
+                "This statement already ends with its own '" + alreadyPaged + "' clause, and a limit or offset"
+                + " was asked for as well. Two of them is a statement nobody wrote, and honouring one of them"
+                + " silently would make a paged result look complete. Drop one: the clause in the statement,"
+                + " or the option.");
         String paged = statement.strip();
         if (paged.endsWith(";"))
             paged = paged.substring(0, paged.length() - 1).strip();
@@ -120,7 +121,7 @@ public final class DqlRunner {
      * sends a statement with two {@code limit} clauses, and whichever the server honours, the result looks
      * complete and is not.
      */
-    static String existingPagingClause(String statement) {
+    public static String existingPagingClause(String statement) {
         String tail = statement.strip().toLowerCase();
         if (tail.endsWith(";"))
             tail = tail.substring(0, tail.length() - 1).strip();
