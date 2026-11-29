@@ -43,15 +43,40 @@ public class ClientReadScopeCheck {
               "select d.id, d.id from document as d where d.event=$1");
 
         check("the root select is scoped", "select id from Document d where event=$1", 5,
-              "select d.id, d.id from document as d where d.event=$1 and (d.organization=5)");
+              "select d.id, d.id from document as d where (d.event=$1) and (d.organization=5)");
 
         check("a select with no where of its own is still scoped", "select id from Document d", 5,
               "select d.id, d.id from document as d where (d.organization=5)");
 
+        // THE CALLER'S OWN FILTER, which is the half this check did not cover until 2026-11-29. Every case
+        // above uses a single-term filter, and a single term regroups the same either way — so the defect
+        // below survived a file written to pin exactly this class of defect.
+        //
+        // `and` binds tighter than `or`, so appending `and (scope)` to a filter with a top-level `or` gives
+        // `A or (B and scope)`: the scope constrains the LAST DISJUNCT ONLY. Since the caller writes the
+        // whole statement, `where <anything> or <anything>` then reads the entire table through any scope.
+        // Measured on the real compiler, not reasoned about: it emitted
+        // `where d.event!=0 or d.event=0 and (...)` before this was fixed.
+        check("a caller filter with a top-level or is parenthesised, so the scope binds all of it",
+              "select id from Document d where event=$1 or event=$2", 5,
+              "select d.id, d.id from document as d where (d.event=$1 or d.event=$2) and (d.organization=5)");
+
+        // The same statement with no token must stay exactly as the caller wrote it: the parentheses are
+        // there to protect the scope, so with no scope to protect they would be noise on every query the
+        // server compiles.
+        check("and is left alone when there is no scope to protect", "select id from Document d where event=$1 or event=$2", null,
+              "select d.id, d.id from document as d where d.event=$1 or d.event=$2");
+
+        // A filter whose or sits inside a function call has no top-level or and needs no help, but it must
+        // not be mangled either.
+        check("a nested or is unaffected",
+              "select id from Document d where event=$1 and (ref=$2 or ref=$3)", 5,
+              "select d.id, d.id from document as d where (d.event=$1 and (d.\"ref\"=$2 or d.\"ref\"=$3)) and (d.organization=5)");
+
         // The one that matters: the subquery is a Document read too, and it gets the same condition.
         check("a subquery selecting the same entity is scoped as well",
               "select id from DocumentLine dl where document in (select id from Document d where event=$1)", 5,
-              "select dl.id, dl.id from document_line as dl where dl.document in (select d.id from document as d where d.event=$1 and (d.organization=5))");
+              "select dl.id, dl.id from document_line as dl where dl.document in (select d.id from document as d where (d.event=$1) and (d.organization=5))");
 
         // And an entity the provider does not scope is left exactly as it was.
         check("an unscoped entity is untouched", "select id from DocumentLine dl where document=$1", 5,
@@ -83,7 +108,7 @@ public class ClientReadScopeCheck {
 
         check("'this' correlates a scope subquery back to the scoped row",
               "select id from Person p where email=$1", 5,
-              "select p.id, p.id from person as p where p.email=$1 and (exists(select tt1.id from document as tt1 where tt1.event=5 and tt1.person_id=p.id))");
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=5 and tt1.person_id=p.id))");
 
         check("'this' still correlates when the scoped row is reached by a join",
               "select id from Document d where person.email=$1", 5,
@@ -99,7 +124,7 @@ public class ClientReadScopeCheck {
 
         check("the rule as it will be written: an array parameter and a correlation",
               "select id from Person p where email=$1", 5,
-              "select p.id, p.id from person as p where p.email=$1 and (exists(select tt1.id from document as tt1 where tt1.event=any($2) and tt1.person_id=p.id))");
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=any($2) and tt1.person_id=p.id))");
 
         // THE KEYWORD FORM, which is what a rule will really be written with: a term the client cannot
         // forge, not a name in the channel the client fills. `in` has to read it as an ARRAY - a scalar
@@ -112,7 +137,7 @@ public class ClientReadScopeCheck {
 
         check("the array-valued caller term compiles to = any(), not in ()",
               "select id from Person p where email=$1", 5,
-              "select p.id, p.id from person as p where p.email=$1 and (exists(select tt1.id from document as tt1 where tt1.event=any($2) and tt1.person_id=p.id))");
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=any($2) and tt1.person_id=p.id))");
 
         // The bare form is only for a term that supplies MANY values. A scalar one on that path, or a plain
         // column, is a mistake that used to be a parse error and must stay one - otherwise the widening
@@ -136,7 +161,7 @@ public class ClientReadScopeCheck {
 
         check("a condition is not scoped again by the entity it reads",
               "select id from Person p where email=$1", 5,
-              "select p.id, p.id from person as p where p.email=$1 and (exists(select tt1.id from document as tt1 where tt1.person_id=p.id))");
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.person_id=p.id))");
 
         // THE OWNERSHIP FORM, which is what the FRONT OFFICE needs and the back office does not. A
         // front-office caller holds no grants, so CALLER_GRANTED_* arrive empty and every scoping arm is
@@ -184,7 +209,7 @@ public class ClientReadScopeCheck {
         // The expectation below is the CORRECT sql, parenthesised the way the join point already does it.
         check("the ownership rule is parenthesised at the root, so the caller's own filter still binds",
               "select id from Person p where email=$1", 5,
-              "select p.id, p.id from person as p where p.email=$1"
+              "select p.id, p.id from person as p where (p.email=$1)"
             + " and (p.frontend_account_id=$2 or p.account_person_id in"
             + " (select tt1.id from person as tt1 where tt1.frontend_account_id=$2))");
 
@@ -203,13 +228,13 @@ public class ClientReadScopeCheck {
         check("a scoped statement keeps its own having",
               "select organization, count(1) from Document d where event=$1 group by organization having count(1)>2", 5,
               "select min(d.id), min(d.organization), count(1) from document as d"
-            + " where d.event=$1 and (d.organization=5 or d.event=99)"
+            + " where (d.event=$1) and (d.organization=5 or d.event=99)"
             + " group by d.organization having count(1)>2");
 
         check("and a grouped statement with no having does not grow one",
               "select organization, count(1) from Document d where event=$1 group by organization", 5,
               "select min(d.id), min(d.organization), count(1) from document as d"
-            + " where d.event=$1 and (d.organization=5 or d.event=99)"
+            + " where (d.event=$1) and (d.organization=5 or d.event=99)"
             + " group by d.organization");
 
         // THE SAME REWRITE FOR THE FRONT-OFFICE DOCUMENT RULE, which the catalogue states as
@@ -233,7 +258,7 @@ public class ClientReadScopeCheck {
 
         check("the front-office document rule, re-expressed, needs no navigation",
               "select id from Document d where event=$1", 5,
-              "select d.id, d.id from document as d where d.event=$1"
+              "select d.id, d.id from document as d where (d.event=$1)"
             + " and (d.person_id in (select tt1.id from person as tt1 where tt1.frontend_account_id=$2"
             + " or tt1.account_person_id in (select ttt1.id from person as ttt1 where ttt1.frontend_account_id=$2)))");
 
