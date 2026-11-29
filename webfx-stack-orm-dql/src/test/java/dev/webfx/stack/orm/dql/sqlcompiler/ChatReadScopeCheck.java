@@ -90,10 +90,20 @@ public class ChatReadScopeCheck {
         // The front-office thread read. The caller's own conversation=$1 survives: a scope condition is
         // AND-ed, so it can only narrow further — which is why this statement leaks nothing even when two
         // differently-scoped callers share one push subscription.
+        // THE PARENTHESES AROUND THE CALLER'S OWN FILTER, in four expectations below: `where (<filter>)
+        // and (<scope>)`. They arrived with the fix for the regrouping bypass (webfx-stack-fork 5ed7af34 on
+        // staging, 7c6db818 on prod, 2026-11-29) — `and` binds tighter than `or`, so a caller writing
+        // `where A or B` used to get `A or (B and scope)` and read the whole table through any scope.
+        //
+        // This file was NOT updated with that fix and had been failing ever since, unnoticed, because the
+        // fix's own verification ran ClientReadScopeCheck and the modality-side ChatReadScopeCheck and not
+        // this one. Four checks, red for the right reason, found 2026-11-29 while changing the rule below.
+        // The expectations were updated by applying the fix's transformation — parenthesise the span
+        // between `where` and the ` and (` at the same depth — not by pasting what the compiler now emits.
         check("ChatMessage at the select root keeps the caller's own filter",
               "select id, content from ChatMessage m where conversation=$1 and kind!=$2",
               "select m.id, m.id, m.content from chat_message as m"
-            + " where m.conversation_id=$1 and m.kind!=$2"
+            + " where (m.conversation_id=$1 and m.kind!=$2)"
             + " and (m.conversation_id in (select tt1.id from conversation as tt1 where tt1.viewer_person_id=$3))");
 
         // THE ONE THAT DECIDED IT: the scoped entity reached as a JOINED table, which is where
@@ -119,7 +129,7 @@ public class ChatReadScopeCheck {
         check("ChatMessageReaction scopes two subqueries deep, contributing one local column",
               "select id, emoji from ChatMessageReaction r where message.conversation=$1",
               "select r.id, r.id, r.emoji from chat_message_reaction as r"
-            + " join message j2 on j2.id=r.message_id where j2.conversation_id=$1"
+            + " join message j2 on j2.id=r.message_id where (j2.conversation_id=$1)"
             + " and (r.message_id in (select tt1.id from message as tt1"
             + " where tt1.conversation_id in (select ttt1.id from conversation as ttt1"
             + " where ttt1.viewer_person_id=$2)))");
@@ -136,7 +146,7 @@ public class ChatReadScopeCheck {
 
         check("the back-office arm binds granted events as an array, not an in-list",
               "select id from ChatMessage m where conversation=$1",
-              "select m.id, m.id from chat_message as m where m.conversation_id=$1"
+              "select m.id, m.id from chat_message as m where (m.conversation_id=$1)"
             + " and (m.conversation_id in (select tt1.id from conversation as tt1 where tt1.event_id=any($2)))");
 
         // ── THE BACK-OFFICE ARM, which has TWO arms and is the one that will actually run ───────────────
@@ -146,29 +156,37 @@ public class ChatReadScopeCheck {
         // for most operators and the support inbox returns nothing. The second arm reaches the organisation
         // through a SUBQUERY, because event.organization is a path and a path is refused at both points.
         //
-        // Both arms in one term is what makes the parentheses load-bearing: appended bare, the caller's own
-        // filter would regroup as `(<filter> and A) or B` and return rows it excluded. The root point gained
-        // those parentheses in 7d79a577; this pins that they hold for the rule that depends on them.
+        // BOTH ARMS IN ONE SUBQUERY, since 2026-11-29, and the move is visible in the sql below: the
+        // disjunction is now INSIDE the event subquery rather than on the scoped table. Same rows — event_id
+        // is a foreign key to event.id — but a top-level `or` on conversation/document defeats their
+        // event_id index and makes the scope cost a full scan. Measured on staging: Document 343 ms -> 1 ms,
+        // Person 3,357 ms -> 304 ms. What the expectations pin here is that the shape reaching Postgres is
+        // `col in (select …)`, which it can plan as a semi-join, and not `col=any(…) or col in (select …)`,
+        // which it cannot.
+        //
+        // The parentheses the injection adds stay load-bearing and are pinned in ClientReadScopeCheck
+        // instead, where they belong: they protect the CALLER's filter, which is the side an attacker
+        // writes, and they must hold whatever shape this rule takes.
         ClientReadScope.registerProvider((dc, token) ->
             "Conversation".equals(String.valueOf(dc))
                 ? ExpressionParser.parseExpression(
-                    "event in CALLER_GRANTED_EVENTS"
-                  + " or event in (select id from Event where organization in CALLER_GRANTED_ORGANIZATIONS)",
+                    "event in (select id from Event where id in CALLER_GRANTED_EVENTS"
+                  + " or organization in CALLER_GRANTED_ORGANIZATIONS)",
                     dc, model())
                 : null);
 
-        check("the back-office arm at the root keeps the caller's own filter outside its or",
+        check("the back-office arm at the root leaves the caller's own filter outside it",
               "select id, status from Conversation c where type=$1",
-              "select c.id, c.id, c.status from conversation as c where c.type=$1"
-            + " and (c.event_id=any($2) or c.event_id in"
-            + " (select tt1.id from event as tt1 where tt1.organization_id=any($3)))");
+              "select c.id, c.id, c.status from conversation as c where (c.type=$1)"
+            + " and (c.event_id in (select tt1.id from event as tt1"
+            + " where tt1.id=any($2) or tt1.organization_id=any($3)))");
 
         check("and survives the join the back-office inbox makes on every read",
               "select id from ChatMessage m where conversation.event=$1",
               "select m.id, m.id from chat_message as m"
             + " join conversation j2 on j2.id=m.conversation_id"
-            + " and (j2.event_id=any($2) or j2.event_id in"
-            + " (select tt1.id from event as tt1 where tt1.organization_id=any($3)))"
+            + " and (j2.event_id in (select tt1.id from event as tt1"
+            + " where tt1.id=any($2) or tt1.organization_id=any($3)))"
             + " where j2.event_id=$1");
 
         // ── THE BOUNDARY. Delete a subquery above, write the dot path it replaces, and this is the
