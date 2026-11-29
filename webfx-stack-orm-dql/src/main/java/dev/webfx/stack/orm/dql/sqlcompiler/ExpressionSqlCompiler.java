@@ -399,8 +399,15 @@ public final class ExpressionSqlCompiler {
     }
 
     private static SqlBuild buildCommonSqlOrder(DqlStatement dqlStatement, SqlBuild sqlBuild, boolean grouped, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader) {
-        if (dqlStatement.getWhere() != null)
+        // Where the CALLER's own filter starts in the where buffer, so the scope below can parenthesise
+        // exactly it and nothing else. Recorded rather than assumed: this clause may already hold text.
+        StringBuilder whereBuilder = null;
+        int callerWhereStart = -1;
+        if (dqlStatement.getWhere() != null) {
+            whereBuilder = sqlBuild.prepareAppend(SqlClause.WHERE, "");
+            callerWhereStart = whereBuilder.length();
             compileExpression(dqlStatement.getWhere(), new Options(sqlBuild, SqlClause.WHERE, null, grouped, false, false, modelReader));
+        }
         // Data scope. ANDed into the where of EVERY select the compiler builds, which is what makes it reach
         // a subquery, a CTE body and each branch of a union without any of them being named here. Compiled
         // like any other expression, so the denying reader sees every column it touches and its parameters
@@ -436,6 +443,20 @@ public final class ExpressionSqlCompiler {
                 String scopeSql = sqlBuild.compileToScratchSqlText(scopeCondition, modelReader);
                 if (sqlBuild.countJoins() != joinCountBefore)
                     throw new IllegalStateException(SqlBuild.NAVIGATING_SCOPE_REFUSED + " (at the select root)");
+                // BOTH sides are parenthesised, and the caller's side is the half this missed until
+                // 2026-11-29. SQL binds `and` tighter than `or`, so appending `and (scope)` to a caller
+                // filter that has a top-level `or` yields `A or (B and scope)` — the scope constrains the
+                // last disjunct only, and `where <anything> or <anything>` reads the whole table. The
+                // note below this one had already reasoned the mirror case through for the RULE's own
+                // top-level `or` and parenthesised that; the caller's filter is the same regrouping seen
+                // from the other side, and it is the one an attacker writes.
+                //
+                // Wrapped only when a scope is actually appended: with nothing ANDed on, the parentheses
+                // would change the emitted SQL of every statement on the server for no gain.
+                if (whereBuilder != null && whereBuilder.length() > callerWhereStart) {
+                    whereBuilder.insert(callerWhereStart, '(');
+                    whereBuilder.append(')');
+                }
                 sqlBuild.prepareAppend(SqlClause.WHERE, " and ").append('(').append(scopeSql).append(')');
             } finally {
                 sqlBuild.setCompilingScopeCondition(wasCompilingScopeCondition);
