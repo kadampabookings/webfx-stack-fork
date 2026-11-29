@@ -48,6 +48,9 @@ public class Function<T> {
         // because compiled SQL is cached by statement text and two callers send the same text.
         new ServerParameterFunction<>("CALLER_PERSON", "caller.person", PrimType.LONG).register();
         new ServerParameterFunction<>("CALLER_ACCOUNT", "caller.account", PrimType.LONG).register();
+        // A guest's booking cart — a STRING, unlike its numeric kin, because the uuid is what both guest
+        // sign-in paths hold without a further lookup. Null for any caller that is not a guest on a cart.
+        new ServerParameterFunction<>("CALLER_CART_UUID", "caller.cartUuid", PrimType.STRING).register();
         // The caller's READ SCOPE, flattened by the server into one array each: the events their grants
         // cover, and the organisations they hold whole. Arrays rather than a value per grant because the
         // predicate is ANDed into somebody else's statement and cannot grow a clause per row, and because
