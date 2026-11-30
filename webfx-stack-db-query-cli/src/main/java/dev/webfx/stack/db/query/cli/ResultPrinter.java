@@ -114,19 +114,28 @@ public final class ResultPrinter {
         return trimmed;
     }
 
-    /** The table a UI client would draw: the select-clause expressions, evaluated against rebuilt entities. */
-    public static void printEntityTable(PrintStream out, DqlEntityTable.Table table, int rowCount) {
-        String[] headers = table.headers();
+    /**
+     * Headers, a rule, and rows, each column as wide as its widest cell.
+     *
+     * <p>Public because the model description prints through it too. One grid renderer, so a field and a
+     * result line up the same way and nobody has to notice which command produced which.
+     */
+    public static void printGrid(PrintStream out, String[] headers, java.util.List<String[]> rows) {
         int[] widths = new int[headers.length];
         for (int c = 0; c < headers.length; c++)
             widths[c] = headers[c].length();
-        for (String[] cell : table.cells())
+        for (String[] cell : rows)
             for (int c = 0; c < headers.length; c++)
                 widths[c] = Math.max(widths[c], cell[c].length());
         out.println(row(headers, widths));
         out.println(separator(widths));
-        for (String[] cell : table.cells())
+        for (String[] cell : rows)
             out.println(row(cell, widths));
+    }
+
+    /** The table a UI client would draw: the select-clause expressions, evaluated against rebuilt entities. */
+    public static void printEntityTable(PrintStream out, DqlEntityTable.Table table, int rowCount) {
+        printGrid(out, table.headers(), java.util.List.of(table.cells()));
         out.println("(" + rowCount + " row" + (rowCount == 1 ? "" : "s")
                     + " — the columns are the select clause's own expressions, evaluated against entities"
                     + " rebuilt here, exactly as a Java or GWT client draws them.)");
