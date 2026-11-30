@@ -24,6 +24,43 @@ public record ServerEndpoint(String host, int port, boolean ssl) {
     public static final String SSL_VARIABLE = "BUS_SERVER_SSL";
 
     /**
+     * What kind of place this is: {@code local}, {@code staging}, or the host itself for anything else.
+     *
+     * <h3>Here rather than in one front end, because both have to agree</h3>
+     *
+     * <p>The terminal uses it to mark a slot that is neither staging nor local, and the window to decide
+     * whether copying rows out needs asking about first. Two copies of "is this production" is the one
+     * duplication that must not happen: if they ever disagreed, one front end would warn and the other
+     * would not, and the quiet one would be the one somebody was using.
+     *
+     * <p><b>It recognises, it does not classify.</b> Anything not visibly local and not visibly staging
+     * answers with its own hostname, and callers treat that as "unrecognised", not as "production". That
+     * is deliberate: a tool that decided what production IS would be wrong the first time somebody stood
+     * up a second environment, and wrong in the direction of saying nothing.
+     */
+    public static String hostLabel(String server) {
+        if (server == null)
+            return "?";
+        ServerEndpoint endpoint = parse(server);
+        String host = endpoint == null ? server : endpoint.host();
+        if (host == null)
+            return "?";
+        String lower = host.toLowerCase();
+        if (lower.equals("localhost") || lower.equals("127.0.0.1") || lower.equals("::1")
+            || lower.endsWith(".localhost") || lower.endsWith(".test"))
+            return "local";
+        if (lower.contains("staging"))
+            return "staging";
+        return host;
+    }
+
+    /** Whether this host is one of the two recognisable kinds. Everything else is treated as the real thing. */
+    public static boolean isRecognisedEnvironment(String server) {
+        String label = hostLabel(server);
+        return "staging".equals(label) || "local".equals(label);
+    }
+
+    /**
      * The endpoint this URL names, or null when it names none.
      *
      * <p>Accepts what an operator would paste: {@code wss://host}, {@code ws://host:8080}, and the http forms

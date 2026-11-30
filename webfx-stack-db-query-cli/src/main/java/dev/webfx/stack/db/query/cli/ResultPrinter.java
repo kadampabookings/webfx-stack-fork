@@ -42,28 +42,12 @@ public final class ResultPrinter {
             out.println("(no rows)");
             return;
         }
-        int[] shown = shownColumns(result, hideIds);
-        int columns = shown.length;
-        if (columns == 0) {
+        Grid grid = asGrid(result, hideIds);
+        if (grid.headers().length == 0) {
             out.println("(every column was an id, and --no-ids dropped them all)");
             return;
         }
-        String[] headers = new String[columns];
-        int[] widths = new int[columns];
-        for (int c = 0; c < columns; c++) {
-            headers[c] = result.columnName(shown[c]);
-            widths[c] = headers[c].length();
-        }
-        String[][] cells = new String[rows][columns];
-        for (int r = 0; r < rows; r++)
-            for (int c = 0; c < columns; c++) {
-                cells[r][c] = String.valueOf(result.value(r, shown[c]));
-                widths[c] = Math.max(widths[c], cells[r][c].length());
-            }
-        out.println(row(headers, widths));
-        out.println(separator(widths));
-        for (String[] cell : cells)
-            out.println(row(cell, widths));
+        printGrid(out, grid.headers(), grid.rows());
         out.println("(" + rows + " row" + (rows == 1 ? "" : "s")
                     + (offset > 0 ? ", from offset " + offset : "")
                     + " — a row count is NOT a count; run the count form for that)");
@@ -84,6 +68,32 @@ public final class ResultPrinter {
             out.println("(the server named no columns, so these headings are positions. Modality's DQL"
                         + " prepends each entity's id to the select list, so a query for two fields can"
                         + " come back with four columns — nothing here was added by this tool.)");
+    }
+
+    /** Headers and cells, however a result was read — what a grid prints and what an export renders. */
+    public record Grid(String[] headers, java.util.List<String[]> rows) {
+    }
+
+    /**
+     * A raw result as headers and cells, with the id columns dropped when asked.
+     *
+     * <p>Public because an export has to see exactly what the grid shows. Printing and exporting from two
+     * different extractions is how a file comes to hold a column the screen did not, or to lose one it
+     * did — and the file is the copy somebody keeps.
+     */
+    public static Grid asGrid(DqlResult result, boolean hideIds) {
+        int[] shown = shownColumns(result, hideIds);
+        String[] headers = new String[shown.length];
+        for (int c = 0; c < shown.length; c++)
+            headers[c] = result.columnName(shown[c]);
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        for (int r = 0; r < result.rowCount(); r++) {
+            String[] cells = new String[shown.length];
+            for (int c = 0; c < shown.length; c++)
+                cells[c] = String.valueOf(result.value(r, shown[c]));
+            rows.add(cells);
+        }
+        return new Grid(headers, rows);
     }
 
     /**
