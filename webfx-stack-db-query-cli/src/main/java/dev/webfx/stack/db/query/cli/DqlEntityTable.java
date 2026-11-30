@@ -56,6 +56,22 @@ public final class DqlEntityTable {
      * mapping the compiler did not produce, an expression that cannot be evaluated against an entity. The
      * caller prints the raw reading instead, which always works.
      */
+    /**
+     * The same thing from the result a caller actually holds.
+     *
+     * <p>Added because unwrapping it at the call site made every caller name {@link QueryResult}, a type
+     * they have no other use for — and a caller that names it needs to depend on the module it lives in.
+     * That is a real cost rather than a tidiness point: the terminal compiled only because an unrelated
+     * dependency happened to be present, and stopped the day it was removed.
+     *
+     * <p>A DIFFERENT NAME, not an overload. Two methods separated only by that parameter make javac load
+     * {@link QueryResult} to choose between them, so an overload reintroduces the very dependency this
+     * exists to remove — which it duly did, with the same error, before this was renamed.
+     */
+    public static Table from(Object dataSourceId, String statement, DqlResult result) {
+        return result == null ? null : of(dataSourceId, statement, result.queryResult());
+    }
+
     public static Table of(Object dataSourceId, String statement, QueryResult queryResult) {
         try {
             if (statement == null || queryResult == null)

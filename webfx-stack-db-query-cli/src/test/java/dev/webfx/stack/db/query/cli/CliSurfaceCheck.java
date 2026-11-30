@@ -181,6 +181,28 @@ public class CliSurfaceCheck {
         check("a path after the host is ignored",
               new ServerEndpoint("h", 443, true).equals(ServerEndpoint.parse("wss://h/eventbus/websocket")));
         check("a scheme-less server is refused rather than guessed", ServerEndpoint.parse("h:443") == null);
+        // ... and where a guess IS wanted, it is made explicitly and only in the safe direction: anything
+        // not visibly local gets TLS, because the alternative is a token crossing the internet in clear.
+        check("a bare host is assumed to be wss",
+              "wss://staging.kadampabookings.org".equals(
+                  ServerEndpoint.assumeScheme("staging.kadampabookings.org")));
+        check("with a port too",
+              "wss://example.org:8443".equals(ServerEndpoint.assumeScheme("example.org:8443")));
+        check("localhost is assumed to be ws, where a dev server actually is",
+              "ws://localhost:8080".equals(ServerEndpoint.assumeScheme("localhost:8080")));
+        check("as is a loopback address", "ws://127.0.0.1".equals(ServerEndpoint.assumeScheme("127.0.0.1")));
+        check("and a .test name", "ws://kbs.test:8080".equals(ServerEndpoint.assumeScheme("kbs.test:8080")));
+        check("an IPv6 address is not cut at its colons",
+              "ws://::1".equals(ServerEndpoint.assumeScheme("::1")));
+        check("an existing scheme is left exactly as written",
+              "http://localhost:8080".equals(ServerEndpoint.assumeScheme("  http://localhost:8080  ")));
+        check("a remote host never silently becomes ws",
+              !String.valueOf(ServerEndpoint.assumeScheme("kadampabookings.org")).startsWith("ws://"));
+        check("nothing stays nothing", ServerEndpoint.assumeScheme("   ") == null);
+        check("and a value with a space in it is still refused, not given a scheme",
+              ServerEndpoint.assumeScheme("nonsense host") == null);
+        check("and the result parses", ServerEndpoint.parse(
+            ServerEndpoint.assumeScheme("staging.kadampabookings.org")) != null);
         check("an unknown scheme is refused", ServerEndpoint.parse("ftp://h") == null);
         check("an empty host is refused", ServerEndpoint.parse("wss://") == null);
         check("a non-numeric port is refused", ServerEndpoint.parse("wss://h:https") == null);
