@@ -125,6 +125,48 @@ public class TokenAudienceCheck {
         check("a token with a broken signature still parses, because this is not a verification",
               Audience.BACK_OFFICE == TokenAudience.of(base64("{\"$aud\":\"bo\"}") + ".123.notamac"));
 
+        section("Why a token could not be read is kept, because the six reasons mean different things");
+        // Collapsed into one null until 2026-11-28, which cost another session three runs: the refusal
+        // asserts "the server is not signing an audience into its tokens", true of the last two reasons
+        // and false of the first four. A reader meeting it goes looking at the server, and the code could
+        // not have known that was the wrong place.
+        check("no token at all", TokenAudience.unreadable(null) == TokenAudience.Unreadable.NO_TOKEN);
+        check("no payload separator",
+              TokenAudience.unreadable("nosep") == TokenAudience.Unreadable.NOT_TOKEN_SHAPED);
+        check("a payload that is not base64url",
+              TokenAudience.unreadable("!!!!.sig") == TokenAudience.Unreadable.NOT_BASE64);
+        check("a payload that is not JSON",
+              TokenAudience.unreadable(base64("not json at all") + ".sig")
+                  == TokenAudience.Unreadable.UNREADABLE_PAYLOAD);
+        check("JSON with no audience claim",
+              TokenAudience.unreadable(base64("{}") + ".sig")
+                  == TokenAudience.Unreadable.NO_AUDIENCE_CLAIM);
+        check("an audience code this build does not know",
+              TokenAudience.unreadable(base64("{\"$aud\":\"zz\"}") + ".sig")
+                  == TokenAudience.Unreadable.UNKNOWN_AUDIENCE_CODE);
+        check("and a readable token has no reason at all",
+              TokenAudience.unreadable(base64("{\"$aud\":\"bo\"}") + ".sig") == null);
+
+        section("Only the two reasons that ARE about the server blame the server");
+        check("a missing token does not blame it",
+              !TokenAudience.Unreadable.NO_TOKEN.blamesTheServer());
+        check("nor a misshapen one", !TokenAudience.Unreadable.NOT_TOKEN_SHAPED.blamesTheServer());
+        check("nor an unreadable payload", !TokenAudience.Unreadable.UNREADABLE_PAYLOAD.blamesTheServer());
+        check("a missing claim does", TokenAudience.Unreadable.NO_AUDIENCE_CLAIM.blamesTheServer());
+        check("and an unknown code does", TokenAudience.Unreadable.UNKNOWN_AUDIENCE_CODE.blamesTheServer());
+
+        section("The refusal carries the diagnosis, and stops asserting what it cannot know");
+        String noToken = TokenAudience.refusal(null, Audience.BACK_OFFICE);
+        check("it still tells the operator what to do", noToken.contains("Sign in again"));
+        check("it names the reason", noToken.contains("no session token at all"));
+        // The sentence that sent somebody to the server for three runs.
+        check("and it does NOT blame the server when the server is not implicated",
+              !noToken.contains("the server is not signing an audience"));
+        String noClaim = TokenAudience.refusal(base64("{}") + ".sig", Audience.BACK_OFFICE);
+        check("while a token that really carries no claim still does",
+              noClaim.contains("the server is not signing an audience"));
+        check("and names which arm was about to be tested", noClaim.contains("back-office"));
+
         System.exit(report("TokenAudienceCheck"));
     }
 

@@ -104,7 +104,7 @@ public final class ServerCallerParameters {
      * by name rather than letting it reach the driver.
      */
     private static final String[] RESERVED_NAMES = {"caller.person", "caller.account",
-        "caller.grantedEvents", "caller.grantedOrganizations"};
+        "caller.grantedEvents", "caller.grantedOrganizations", "caller.cartUuid"};
 
     /**
      * The prefix every server-supplied name carries — the same as {@code ServerParameterFunction.PARAMETER_NAME_PREFIX},

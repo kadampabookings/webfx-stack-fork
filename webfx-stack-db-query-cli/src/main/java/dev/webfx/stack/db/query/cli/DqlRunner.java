@@ -1,6 +1,7 @@
 package dev.webfx.stack.db.query.cli;
 
 import dev.webfx.stack.db.query.QueryArgument;
+import dev.webfx.stack.db.query.QueryResult;
 import dev.webfx.stack.db.query.QueryService;
 
 /**
@@ -71,8 +72,13 @@ public final class DqlRunner {
         String refusal = ClientPath.refusalFor(argument);
         if (refusal != null)
             throw new IllegalArgumentException(refusal);
-        return new DqlResult(ClientRuntime.await(QueryService.executeQuery(argument), timeoutMillis,
-                                                 "The query"));
+        QueryResult queryResult = ClientRuntime.await(QueryService.executeQuery(argument), timeoutMillis,
+                                                      "The query");
+        // Named from the statement, and only when the compiled mapping accounts for exactly the columns
+        // that came back. See DqlColumnNames: this compilation is not the server's, so agreeing about the
+        // shape is the whole licence to put words above the data.
+        return new DqlResult(queryResult, DqlColumnNames.forStatement(
+            dataSourceId, statement, queryResult == null ? 0 : queryResult.getColumnCount()));
     }
 
     /** Runs a statement with the server paging it. */
@@ -97,9 +103,10 @@ public final class DqlRunner {
         String alreadyPaged = existingPagingClause(statement);
         if (alreadyPaged != null)
             throw new IllegalArgumentException(
-                "This statement already ends with its own '" + alreadyPaged + "' clause, so the tool will not"
-                + " add another: two of them is a statement nobody wrote, and honouring one of them silently"
-                + " would make a paged result look complete. Remove it, or run it with -c as written.");
+                "This statement already ends with its own '" + alreadyPaged + "' clause, and a limit or offset"
+                + " was asked for as well. Two of them is a statement nobody wrote, and honouring one of them"
+                + " silently would make a paged result look complete. Drop one: the clause in the statement,"
+                + " or the option.");
         String paged = statement.strip();
         if (paged.endsWith(";"))
             paged = paged.substring(0, paged.length() - 1).strip();
@@ -120,7 +127,7 @@ public final class DqlRunner {
      * sends a statement with two {@code limit} clauses, and whichever the server honours, the result looks
      * complete and is not.
      */
-    static String existingPagingClause(String statement) {
+    public static String existingPagingClause(String statement) {
         String tail = statement.strip().toLowerCase();
         if (tail.endsWith(";"))
             tail = tail.substring(0, tail.length() - 1).strip();

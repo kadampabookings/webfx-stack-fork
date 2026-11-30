@@ -76,10 +76,25 @@ public class SessionCacheCheck {
         }
         check("and loading it throws, naming the fix", refused);
         check("the file is still there — deleting it would hide the misconfiguration", Files.exists(cache.file()));
+        // WRITING IS REFUSED TOO, which it was not before slots existed. Then a store truncated the file and
+        // wrote one session, so it could repair the mode on its way past and nothing was trusted. A store
+        // now has to READ, to keep the other slots -- and a file the group or the world can write may hold
+        // slots somebody else put there, so reading them back would adopt them and present them later as
+        // this operator's own. Refusing is the smaller cost, and `signout` still works to throw the file
+        // away because clearing deletes without reading.
+        boolean writeRefused = false;
+        try {
+            cache.store("org-1", entry);
+        } catch (IOException e) {
+            writeRefused = e.getMessage().contains("chmod 600");
+        }
+        check("and storing into it throws as well, rather than adopting what is in it", writeRefused);
+        check("no slot was written", !Files.readString(cache.file()).contains("org-1"));
 
         section("A session past the server's access window is deleted, not presented");
-        cache.store(entry); // re-store, which also restores the mode
-        check("re-storing restores mode 600", "rw-------".equals(modeOf(cache.file())));
+        setMode(cache.file(), "rw-------"); // the operator's chmod, which the refusal above named
+        cache.store(entry);
+        check("the mode the operator restored is kept", "rw-------".equals(modeOf(cache.file())));
         check("one millisecond before the TTL it is still presented",
               cache.load(NOW + SessionCache.TTL_MILLIS - 1) != null);
         cache.store(entry);
@@ -113,6 +128,111 @@ public class SessionCacheCheck {
         check("the cache is gone after clear()", !Files.exists(cache.file()));
         check("and clearing again is not an error", clearTwiceSucceeds(cache));
 
+        section("Several identities, each in its own slot");
+        SessionCache.Entry operator = new SessionCache.Entry("operator-token", "operator",
+                                                             Audience.BACK_OFFICE, "wss://example:443", NOW);
+        SessionCache.Entry member = new SessionCache.Entry("member-token", "member@example.org",
+                                                           Audience.FRONT_OFFICE, "wss://example:443", NOW);
+        cache.store("org-1", operator);
+        cache.store("booker", member);
+        check("both are held at once", cache.slots(NOW).size() == 2);
+        check("each keeps its OWN token", "operator-token".equals(cache.load(NOW, "org-1").token())
+                                          && "member-token".equals(cache.load(NOW, "booker").token()));
+        // The audience travels with the identity. One of these is a back-office session and the other is
+        // not, and presenting either under the other's arm is a refusal the operator did not write.
+        check("and its own audience", cache.load(NOW, "org-1").audience() == Audience.BACK_OFFICE
+                                      && cache.load(NOW, "booker").audience() == Audience.FRONT_OFFICE);
+        check("signing in makes that slot current, because it says who you want to be",
+              "booker".equals(cache.currentSlot()));
+        check("so the unnamed load presents it", "member-token".equals(cache.load(NOW).token()));
+        cache.makeCurrent("org-1");
+        check("switching changes what the unnamed load presents",
+              "operator-token".equals(cache.load(NOW).token()));
+        check("and the other slot is still there", cache.load(NOW, "booker") != null);
+        check("a slot that was never written reads as nothing", cache.load(NOW, "nobody") == null);
+        check("and listing marks exactly one as current",
+              cache.slots(NOW).stream().filter(SessionCache.Slot::current).count() == 1);
+
+        section("A slot expires on ITS OWN clock, and takes nothing else with it");
+        // The hazard slots introduce is an identity that changes without being asked for. Expiry is where
+        // that would happen by accident: a shared clock would empty the file the first time any one
+        // identity went quiet for half an hour, and an operator mid-comparison would be signed out of all
+        // of them at once with nothing on screen to say why.
+        cache.store("stale", new SessionCache.Entry("stale-token", "old", Audience.BACK_OFFICE,
+                                                    "wss://example:443", NOW - SessionCache.TTL_MILLIS));
+        check("the expired slot reads as nothing", cache.load(NOW, "stale") == null);
+        check("and is DELETED rather than left on disk",
+              cache.slots(NOW).stream().noneMatch(slot -> slot.name().equals("stale")));
+        check("while the live ones are untouched", cache.load(NOW, "org-1") != null
+                                                   && cache.load(NOW, "booker") != null);
+        check("one second before its TTL it is still live",
+              cache.load(NOW + SessionCache.TTL_MILLIS - 1, "org-1") != null);
+
+        section("Signing out of the current slot leaves NOBODY current");
+        // Not the next slot along. An operator who signs out of org-1 and runs a probe must be refused for
+        // want of a session -- if the tool quietly promoted booker, the probe would answer, correctly, as
+        // somebody the operator had not chosen, and nothing on screen would say so. That is the 28 November
+        // leak with a different cause.
+        cache.makeCurrent("org-1");
+        cache.clear("org-1");
+        check("the slot is gone", cache.load(NOW, "org-1") == null);
+        check("the other one survived", cache.load(NOW, "booker") != null);
+        check("and NOTHING is presented until somebody chooses", cache.load(NOW) == null);
+        check("the choice is still offered", cache.slots(NOW).size() == 1);
+
+        section("Signing out of a slot you were NOT using leaves you exactly where you were");
+        // The other half of the rule above, and the half that was missing: the first version of this check
+        // only ever cleared the CURRENT slot, so nothing contradicted a sign-out message that announced
+        // "NOBODY is current" whatever had been cleared. On staging it announced it while the operator was
+        // still signed in as somebody else.
+        cache.store("org-1", operator);
+        cache.store("booker", member);
+        cache.makeCurrent("org-1");
+        cache.clear("booker");
+        check("the slot signed out of is gone", cache.load(NOW, "booker") == null);
+        check("and you are STILL the one you were", "operator-token".equals(cache.load(NOW).token()));
+        check("which the listing agrees with",
+              cache.slots(NOW).stream().anyMatch(SessionCache.Slot::current));
+        cache.clear("org-1");
+
+        section("The last slot out deletes the file");
+        cache.store("booker", member);
+        cache.clear("booker");
+        check("no empty credential file is left behind", !Files.exists(cache.file()));
+
+        section("A file written before slots existed still signs you in");
+        // An operator upgrading mid-session keeps the session they are in the middle of. Written by hand in
+        // the old shape rather than by an old build, because the old build is gone.
+        Files.writeString(cache.file(), "token=legacy-token\nusername=operator\naudience=back-office\n"
+                                        + "server=wss://example:443\nstoredAt=" + NOW + "\n");
+        setMode(cache.file(), "rw-------");
+        check("it reads as the default slot", "legacy-token".equals(cache.load(NOW).token()));
+        check("with its fields intact", "operator".equals(cache.load(NOW).username())
+                                        && cache.load(NOW).audience() == Audience.BACK_OFFICE);
+        check("named as the default slot", SessionCache.DEFAULT_SLOT.equals(cache.currentSlot()));
+        cache.store("org-1", operator);
+        check("and the next write keeps it, in the new shape",
+              "legacy-token".equals(cache.load(NOW, SessionCache.DEFAULT_SLOT).token())
+              && Files.readString(cache.file()).contains(SessionCache.DEFAULT_SLOT + ".token="));
+        check("with no ambiguous bare key left over",
+              !Files.readString(cache.file()).contains("\ntoken="));
+        cache.clear();
+
+        section("A slot name cannot make the file ambiguous");
+        // The format is '<slot>.<field>', so a dot in a name would make a.b.token unreadable: slot 'a.b'
+        // field 'token', or slot 'a' field 'b.token'? And a slot called 'token' would write token.token
+        // beside a legacy bare token=, which is the one thing the migration above has to be able to tell
+        // apart. Both are refused at the door rather than handled.
+        check("a dot is refused", SessionCache.slotNameProblem("a.b") != null);
+        check("a field name is refused", SessionCache.slotNameProblem("token") != null);
+        check("'current' is refused", SessionCache.slotNameProblem("current") != null);
+        check("an empty name is refused", SessionCache.slotNameProblem("") != null);
+        check("whitespace is refused", SessionCache.slotNameProblem("two words") != null);
+        check("an upper-case name is refused", SessionCache.slotNameProblem("Org-1") != null);
+        check("and an ordinary one is not", SessionCache.slotNameProblem("org-1") == null);
+        check("nor is one with an underscore", SessionCache.slotNameProblem("day_course") == null);
+        check("storing under a refused name throws rather than writing", refusesName(cache, entry));
+
         section("The token never reaches a log line through toString");
         String printed = entry.toString();
         check("toString does not contain the token", !printed.contains("a-token-shaped-string"));
@@ -133,6 +253,17 @@ public class SessionCacheCheck {
             return false;
         } catch (IOException e) {
             return e.getMessage() != null && e.getMessage().contains("symbolic link");
+        }
+    }
+
+    static boolean refusesName(SessionCache cache, SessionCache.Entry entry) {
+        try {
+            cache.store("a.b", entry);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        } catch (IOException e) {
+            return false;   // Refused for the wrong reason, which is not the same as refused.
         }
     }
 

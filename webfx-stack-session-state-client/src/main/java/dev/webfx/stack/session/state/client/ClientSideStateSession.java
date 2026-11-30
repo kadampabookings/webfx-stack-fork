@@ -26,10 +26,33 @@ public final class ClientSideStateSession {
     private static final String ACTIVE_CLIENT_SESSION_ID = ACTIVE_CLIENT_SESSION_ID_PREFIX + "activeClientSessionId";
     private static final String RUN_ID = Uuid.randomUuid();
     private static final Boolean BACKOFFICE = Meta.getBackoffice(); // Backoffice applications should set this flag to true
-    private static final ClientSideStateSession INSTANCE = new ClientSideStateSession();
+    /**
+     * Created on first USE, not on class load — which is a correctness property and not a micro-optimisation.
+     *
+     * <p>The constructor resolves the session store through {@link SessionService}, and a {@code static
+     * final} field resolved it the instant anything caused this class to be loaded. An application that
+     * wants a different store therefore had no moment in which to say so: by the time its earliest boot
+     * level ran, the reference had been taken and could not be withdrawn. The read-scope CLI met this
+     * head on. It replaces the store with one that persists nothing, because the default serialises every
+     * session attribute — {@code userToken} and {@code userId} among them — into a file under
+     * {@code ~/.webfx} that {@code JreLocalStorageProvider} creates with the umask rather than 600. Its
+     * replacement, installed at the earliest boot level there is, was still too late: the live instance
+     * went on writing through the store captured before any of it ran.
+     *
+     * <p>The holder is the idiom rather than a null check because this is read from whichever thread asks
+     * first — class initialisation gives the same thread-safety the {@code static final} had, and gives it
+     * at first use instead of at load.
+     *
+     * <p>Nothing observable moves. Every path that reads or writes this session arrives through
+     * {@link #getInstance()}, so the restore that used to happen at load now happens immediately before the
+     * first thing that could care about it.
+     */
+    private static final class Holder {
+        private static final ClientSideStateSession INSTANCE = new ClientSideStateSession();
+    }
 
     public static ClientSideStateSession getInstance() {
-        return INSTANCE;
+        return Holder.INSTANCE;
     }
 
     private final SessionStore sessionStore;
@@ -91,7 +114,18 @@ public final class ClientSideStateSession {
     private void scheduleSessionStorage() {
         if (scheduledSessionStore == null)
             UiScheduler.scheduleDeferred(scheduledSessionStore = () -> {
-                sessionStore.put(clientSession);
+                // RESOLVED HERE, not read from the field captured in the constructor. An application
+                // that replaces the session store — the read-scope CLI replaces it with one that persists
+                // nothing, because the default writes every session attribute, userToken included, to a
+                // file created with the umask rather than 600 — had no way to be heard on this path: the
+                // instance is built the first time anything asks for it, which can be before the earliest
+                // boot level, and the reference taken then outlived every later swap. Writes were still
+                // going to the old store while getSessionStore() answered with the new one.
+                //
+                // Reads keep the captured store on purpose. The constructor's createSession and get run
+                // before any application code exists, so there is nothing yet to prefer; it is the WRITING
+                // that an application has an interest in, and this is the only place it happens.
+                SessionService.getSessionStore().put(clientSession);
                 LocalStorage.setItem(ACTIVE_CLIENT_SESSION_ID, clientSession.id());
                 scheduledSessionStore = null;
             });

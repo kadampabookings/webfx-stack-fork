@@ -1,0 +1,104 @@
+package dev.webfx.stack.db.query.cli;
+
+import dev.webfx.stack.db.query.QueryResult;
+import dev.webfx.stack.orm.datasourcemodel.service.DataSourceModelService;
+import dev.webfx.stack.orm.domainmodel.DataSourceModel;
+import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlCompiled;
+import dev.webfx.stack.orm.entity.Entity;
+import dev.webfx.stack.orm.entity.EntityList;
+import dev.webfx.stack.orm.entity.EntityStore;
+import dev.webfx.stack.orm.entity.query_result_to_entities.QueryResultToEntitiesMapper;
+import dev.webfx.stack.orm.expression.Expression;
+import dev.webfx.stack.orm.expression.terms.Select;
+
+/**
+ * The table a Java or GWT client would draw: entities rebuilt in memory, then one expression evaluated per
+ * cell.
+ *
+ * <h3>Why a second way of printing a result</h3>
+ *
+ * <p>The raw reading prints the result set as it arrived, which is honest and is not what was asked for.
+ * {@code select name,country.name from Organization} arrives as four columns, because DQL prepends each
+ * entity's id to the select list — so the operator reads a table whose shape they have to reconstruct from
+ * a rule about the compiler.
+ *
+ * <p>Every UI client in this project solves that by not reading the result set at all. It rebuilds the
+ * entities through the same query mapping, and then evaluates each select-clause expression against each
+ * entity to fill a cell. The columns are then exactly the ones written down, in the order written, named
+ * by the expressions themselves — ids appear when {@code id} was asked for and not otherwise.
+ *
+ * <p>This is that path, in a terminal. It is not a reimplementation: {@link QueryResultToEntitiesMapper}
+ * and {@link Entity#evaluate(Expression)} are the client's own, so a cell here is the cell a grid would
+ * show, including the values that come from expressions the database never computed.
+ *
+ * <h3>What it is not good for</h3>
+ *
+ * <p>An aggregate is not an entity. {@code select count(1) as n} maps to one entity whose id is a
+ * degenerate constant, and evaluating {@code count(1)} against it asks a question only the database could
+ * answer. Those statements belong in the raw reading, and the caller is expected to fall back to it —
+ * which is why everything here answers null rather than throwing, as {@link DqlColumnNames} does.
+ *
+ * @author Claude Code
+ */
+public final class DqlEntityTable {
+
+    private DqlEntityTable() {
+    }
+
+    /** Headings and cells, or null when this statement is not one to read as entities. */
+    public record Table(String[] headers, String[][] cells) {
+    }
+
+    /**
+     * The table, or null when it cannot be built with certainty.
+     *
+     * <p>Null covers everything unexpected: no model in this process, a statement that is not a select, a
+     * mapping the compiler did not produce, an expression that cannot be evaluated against an entity. The
+     * caller prints the raw reading instead, which always works.
+     */
+    public static Table of(Object dataSourceId, String statement, QueryResult queryResult) {
+        try {
+            if (statement == null || queryResult == null)
+                return null;
+            DataSourceModel dataSourceModel = DataSourceModelService.getDataSourceModel(dataSourceId);
+            if (dataSourceModel == null)
+                return null;
+            Select<?> select = dataSourceModel.parseSelect(statement);
+            if (select == null || select.getFields() == null)
+                return null;
+            Expression<?>[] fields = select.getFields().getExpressions();
+            if (fields == null || fields.length == 0)
+                return null;
+            SqlCompiled compiled = dataSourceModel.compileSelect(select);
+            if (compiled == null || compiled.getQueryMapping() == null)
+                return null;
+            EntityStore store = EntityStore.create(dataSourceModel);
+            EntityList<Entity> entities = QueryResultToEntitiesMapper.mapQueryResultToEntities(
+                queryResult, compiled.getQueryMapping(), store, "cli-table");
+            if (entities == null)
+                return null;
+            String[] headers = new String[fields.length];
+            for (int c = 0; c < fields.length; c++) {
+                // An expression writes itself out as what was typed, aliases included: 'count(1) as n'
+                // heads its own column. The fallback is plain defensiveness about a toString this code
+                // does not own -- NOT a recorded failure. (I briefly believed it was one, having grepped
+                // the output for headings I expected and concluded from their absence that there were
+                // none. The separator was thirteen dashes under a thirteen-character heading, which is
+                // what I should have read.)
+                String header = String.valueOf(fields[c]);
+                headers[c] = header == null || header.isBlank() ? "col" + c : header;
+            }
+            String[][] cells = new String[entities.size()][fields.length];
+            for (int r = 0; r < entities.size(); r++) {
+                Entity entity = entities.get(r);
+                for (int c = 0; c < fields.length; c++) {
+                    Object value = entity == null ? null : entity.evaluate((Expression) fields[c]);
+                    cells[r][c] = value == null ? "" : String.valueOf(value);
+                }
+            }
+            return new Table(headers, cells);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+}
