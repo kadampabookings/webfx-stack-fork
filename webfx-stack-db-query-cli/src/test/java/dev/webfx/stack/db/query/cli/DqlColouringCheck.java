@@ -54,6 +54,7 @@ public class DqlColouringCheck {
                 case KEYWORD -> 'K';
                 case CLASS -> 'C';
                 case FIELD -> 'F';
+                case PARAMETER -> 'P';
             };
             for (int i = span.start(); i < span.end(); i++)
                 out[i] = c;
@@ -109,6 +110,43 @@ public class DqlColouringCheck {
         colours("numbers are not coloured",
                 "limit 20",
                 "KKKKK ..");
+
+        section("parameters, in all three spellings:");
+        colours("a positional $n",
+                "where id = $1",
+                "KKKKK FF . PP");
+        colours("a named :one",
+                "where a = :one",
+                "KKKKK . . PPPP");
+        colours("a named ?one, the KBS2 spelling",
+                "where a = ?one",
+                "KKKKK . . PPPP");
+        colours("the marker and its name are ONE span, not two",
+                "where a=:p and b=?q and c=$3",
+                "KKKKK ..PP KKK ..PP KKK ..PP");
+        colours("a parameter named after a field is a PARAMETER, not that field",
+                "where :name = 1",
+                "KKKKK PPPPP . .");
+
+        section("the three things that look like parameters and are not:");
+        colours("a :: cast is not a :parameter",
+                "where price::text = 'x'",
+                "KKKKK FFFFF...... . ...");
+        colours("the ?. operator is not a ?parameter",
+                "where a ?. b = 3",
+                "KKKKK . .. . . .");
+        colours("a ternary's ? and : are separated only by the space after them",
+                "select a ? b : c from X",
+                "KKKKKK . . . . . KKKK .");
+        colours("a lone marker with a gap is not a parameter",
+                "where a = : b",
+                "KKKKK . . . .");
+        colours("$ takes a number, so $foo is not one",
+                "where a = $foo",
+                "KKKKK . . ....");
+        colours("and a name inside a string never was",
+                "where name = ':notaparam'",
+                "KKKKK FFFF . ............");
 
         section("half-typed DQL — the cases that must not throw:");
         colours("a word being typed is simply not a keyword yet",

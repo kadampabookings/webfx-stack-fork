@@ -53,8 +53,8 @@ import java.util.Set;
  */
 public final class DqlColouring {
 
-    /** The three colours. Everything else is left plain, which is the absence of a span, not a kind. */
-    public enum Kind { KEYWORD, CLASS, FIELD }
+    /** The colours. Everything else is left plain, which is the absence of a span, not a kind. */
+    public enum Kind { KEYWORD, CLASS, FIELD, PARAMETER }
 
     /** A half-open range of the line, {@code [start, end)}, and what it is. */
     public record Span(int start, int end, Kind kind) {
@@ -114,6 +114,37 @@ public final class DqlColouring {
         if (line == null || line.isEmpty())
             return spans;
         Vocabulary words = vocabulary == null ? Vocabulary.EMPTY : vocabulary;
+        List<Token> tokens = lex(line);
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
+            if (next != null && isParameter(token, next)) {
+                // The marker and its name are one thing on screen, so they are one span.
+                spans.add(new Span(token.start(), next.end(), Kind.PARAMETER));
+                i++;   // and the name is the parameter's, not a field that happens to share its spelling
+                continue;
+            }
+            Kind kind = kindOf(token.sym(), token.text(), words);
+            if (kind != null)
+                spans.add(new Span(token.start(), token.end(), kind));
+        }
+        return spans;
+    }
+
+    /** One token, with where it sits in the line. */
+    private record Token(int sym, int start, int end, String text) {
+    }
+
+    /**
+     * The line's tokens, in order and inside the line. <b>Never throws</b> — see {@link #spans}.
+     *
+     * <p>A {@code STRING} arrives at the position of its CLOSING quote with length 1, because the lexer
+     * gathers the body in a state. That cannot be coloured and cannot be trusted to be in order either,
+     * so anything that would overlap its predecessor or leave the line is dropped here rather than
+     * reaching the caller.
+     */
+    private static List<Token> lex(String line) {
+        List<Token> tokens = new ArrayList<>();
         ExpressionLexer lexer = new ExpressionLexer(new StringReader(line));
         int consumedTo = 0;
         try {
@@ -121,22 +152,50 @@ public final class DqlColouring {
             while ((symbol = lexer.next_token()) != null && symbol.sym != ExpressionSymbols.EOF) {
                 int start = symbol.right;              // the column the match started at (%column in the .flex)
                 int end = start + lexer.yylength();
-                // A STRING arrives at the position of its CLOSING quote with length 1, because the lexer
-                // gathers the body in a state. That cannot be coloured and must not be trusted to be in
-                // order either, so anything that would overlap or leave the line is dropped rather than
-                // producing a segment the control would reject.
                 if (start < consumedTo || end > line.length() || start < 0 || end <= start)
                     continue;
-                Kind kind = kindOf(symbol.sym, lexer.yytext(), words);
-                if (kind != null) {
-                    spans.add(new Span(start, end, kind));
-                    consumedTo = end;
-                }
+                tokens.add(new Token(symbol.sym, start, end, lexer.yytext()));
+                consumedTo = end;
             }
         } catch (Throwable ignoredSoColourDegradesInsteadOfVanishing) {
             // Deliberately Throwable: "Illegal character <~>" is an Error.
         }
-        return spans;
+        return tokens;
+    }
+
+    /**
+     * Whether a marker and the token after it are one parameter — {@code $1}, {@code :name}, {@code ?name}.
+     *
+     * <h3>Why nothing has to be excluded by hand</h3>
+     *
+     * <p>The three things that look like parameters and are not come apart on their own, which was worth
+     * checking against the lexer rather than assuming:
+     *
+     * <ul>
+     *   <li><b>A cast.</b> {@code price::text} produces a single {@code DOUBLE_COLON}, never a
+     *       {@code COLON}, so there is no marker to pair.</li>
+     *   <li><b>The outer-join operator.</b> {@code a ?. b} produces {@code QUESTION_DOT}, likewise.</li>
+     *   <li><b>A ternary.</b> {@code a ? b : c} does produce a {@code QUESTION} and a {@code COLON}, and
+     *       is separated only by ADJACENCY: its {@code ?} ends at column 10 while {@code b} starts at 11,
+     *       whereas {@code ?b} ends and starts at the same column. That is the whole of the rule, and the
+     *       reason it is stated in positions rather than in characters.</li>
+     * </ul>
+     *
+     * <p>A name inside a string literal never arrives either, since the lexer emits no tokens for string
+     * bodies — so {@code ':notaparam'} is plain without anything here saying so.
+     *
+     * <p>{@code $} takes a NUMBER and nothing else: positions are the only thing DQL numbers that way, and
+     * {@code $foo} is not a parameter in any spelling.
+     */
+    private static boolean isParameter(Token marker, Token name) {
+        if (name.start() != marker.end())          // glued, or it is not a parameter
+            return false;
+        return switch (marker.sym()) {
+            case ExpressionSymbols.DOLLAR -> name.sym() == ExpressionSymbols.NUMBER;
+            case ExpressionSymbols.COLON, ExpressionSymbols.QUESTION ->
+                name.sym() == ExpressionSymbols.IDENTIFIER;
+            default -> false;
+        };
     }
 
     private static Kind kindOf(int symbolType, String text, Vocabulary words) {
