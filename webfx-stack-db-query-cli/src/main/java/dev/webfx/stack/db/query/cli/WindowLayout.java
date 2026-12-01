@@ -9,7 +9,7 @@ import java.util.Properties;
 
 /**
  * How the window was arranged last time: which panel was open and how wide, where each of the two bars
- * inside it was left, and whether it was dark.
+ * inside it was left, whether it was dark, and the two numbers the operator can set for themselves.
  *
  * <h3>Not a secret, and said so</h3>
  *
@@ -37,6 +37,8 @@ public final class WindowLayout {
     private static final String CLASSES_HEIGHT = "classesHeight";
     private static final String DARK_MODE = "darkMode";
     private static final String PANEL = "panel";
+    private static final String EDITOR_FONT_SIZE = "editorFontSize";
+    private static final String TIMEOUT_SECONDS = "statementTimeoutSeconds";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
@@ -59,6 +61,19 @@ public final class WindowLayout {
 
     /** The panel the left bar opens on, by the tool's own name. */
     public static final String DEFAULT_PANEL = "domain";
+
+    /** The editor's point size, and the range a window stays usable in. */
+    public static final int DEFAULT_EDITOR_FONT_SIZE = 13, MIN_EDITOR_FONT_SIZE = 9, MAX_EDITOR_FONT_SIZE = 24;
+
+    /**
+     * How long a statement may take, in seconds.
+     *
+     * <p>The floor is five rather than one: a read that is refused because the operator typed 1 looks
+     * exactly like a read the server refused, and this tool exists to tell those apart. The ceiling is
+     * five minutes, which is longer than anything this window should be asking a production server for
+     * and short enough that a mistyped value cannot wedge it until somebody kills the process.
+     */
+    public static final int DEFAULT_TIMEOUT_SECONDS = 30, MIN_TIMEOUT_SECONDS = 5, MAX_TIMEOUT_SECONDS = 300;
 
     private final Path file;
 
@@ -119,6 +134,38 @@ public final class WindowLayout {
     /** The share of the browser's height the class list had, clamped like the editor's and for the same reason. */
     public double classesHeight() {
         return fraction(CLASSES_HEIGHT, DEFAULT_CLASSES_HEIGHT);
+    }
+
+    /** The editor's point size, clamped to something readable. */
+    public int editorFontSize() {
+        return whole(EDITOR_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+    }
+
+    /** How long a statement may take, in seconds. */
+    public int statementTimeoutSeconds() {
+        return whole(TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS);
+    }
+
+    /** Writes the editor's point size. Its own moment, like the theme's. */
+    public void saveEditorFontSize(int points) {
+        put(EDITOR_FONT_SIZE, String.valueOf(
+            Math.min(MAX_EDITOR_FONT_SIZE, Math.max(MIN_EDITOR_FONT_SIZE, points))));
+    }
+
+    /** Writes the statement timeout, in seconds. */
+    public void saveStatementTimeoutSeconds(int seconds) {
+        put(TIMEOUT_SECONDS, String.valueOf(
+            Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, seconds))));
+    }
+
+    /** One stored whole number, clamped — the same contract {@link #fraction} has for the bars. */
+    private int whole(String key, int fallback, int min, int max) {
+        try {
+            int value = Integer.parseInt(read().getProperty(key, "").trim());
+            return Math.min(max, Math.max(min, value));
+        } catch (NumberFormatException | NullPointerException e) {
+            return fallback;
+        }
     }
 
     /** Whether the window was dark. */

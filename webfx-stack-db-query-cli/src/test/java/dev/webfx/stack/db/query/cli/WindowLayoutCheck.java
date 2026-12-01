@@ -128,6 +128,42 @@ public final class WindowLayoutCheck {
         Files.writeString(layout.file(), "darkMode=yes please\n");
         check("a darkMode that is not a boolean reads as light", !layout.darkMode());
 
+        section("The two numbers the operator sets, clamped so a typo cannot wedge the window");
+        WindowLayout prefs = new WindowLayout(Files.createTempDirectory("kbs-prefs").resolve("conf"));
+        check("font size defaults", prefs.editorFontSize() == WindowLayout.DEFAULT_EDITOR_FONT_SIZE);
+        check("timeout defaults", prefs.statementTimeoutSeconds() == WindowLayout.DEFAULT_TIMEOUT_SECONDS);
+        prefs.saveEditorFontSize(17);
+        prefs.saveStatementTimeoutSeconds(90);
+        check("a chosen font size comes back", prefs.editorFontSize() == 17);
+        check("a chosen timeout comes back", prefs.statementTimeoutSeconds() == 90);
+        // Clamped on the way IN as well as out, so a file written by this tool is already in range.
+        prefs.saveEditorFontSize(400);
+        check("an absurd font size is clamped when written",
+              prefs.editorFontSize() == WindowLayout.MAX_EDITOR_FONT_SIZE);
+        prefs.saveStatementTimeoutSeconds(0);
+        check("a zero timeout is clamped when written",
+              prefs.statementTimeoutSeconds() == WindowLayout.MIN_TIMEOUT_SECONDS);
+        Files.writeString(prefs.file(), "editorFontSize=2\nstatementTimeoutSeconds=99999\n");
+        check("and a hand-edited file is clamped when read",
+              prefs.editorFontSize() == WindowLayout.MIN_EDITOR_FONT_SIZE
+              && prefs.statementTimeoutSeconds() == WindowLayout.MAX_TIMEOUT_SECONDS);
+        Files.writeString(prefs.file(), "editorFontSize=big\nstatementTimeoutSeconds=\n");
+        check("nonsense falls back to the defaults",
+              prefs.editorFontSize() == WindowLayout.DEFAULT_EDITOR_FONT_SIZE
+              && prefs.statementTimeoutSeconds() == WindowLayout.DEFAULT_TIMEOUT_SECONDS);
+
+        section("The six facts still do not get crossed");
+        layout.save(true, 0.21, 0.32, 0.43);
+        layout.saveDarkMode(true);
+        layout.savePanel("settings");
+        layout.saveEditorFontSize(17);
+        layout.saveStatementTimeoutSeconds(90);
+        check("every one of them is itself",
+              layout.browserWidth() == 0.21 && layout.editorHeight() == 0.32
+              && layout.classesHeight() == 0.43 && layout.darkMode()
+              && layout.panel().equals("settings") && layout.editorFontSize() == 17
+              && layout.statementTimeoutSeconds() == 90);
+
         section("It holds nothing that needs protecting");
         layout.save(true, 0.3, 0.4, 0.6);
         String contents = Files.readString(layout.file());
