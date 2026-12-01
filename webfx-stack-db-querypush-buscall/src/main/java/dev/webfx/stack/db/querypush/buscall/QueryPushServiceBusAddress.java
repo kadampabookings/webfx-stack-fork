@@ -12,5 +12,7 @@ public final class QueryPushServiceBusAddress {
     public static final String GET_SQL_ANALYZE_RESULT_METHOD_ADDRESS = "service/querypush/getSqlAnalyzeResult";
     public static final String RESET_SQL_ANALYZE_METHOD_ADDRESS = "service/querypush/resetSqlAnalyze";
     public static final String RESET_SQL_MONITOR_METHOD_ADDRESS = "service/querypush/resetSqlMonitor";
+    public static final String ARM_DQL_ANALYZE_METHOD_ADDRESS = "service/querypush/armDqlAnalyze";
+    public static final String GET_DQL_ANALYZE_RESULT_METHOD_ADDRESS = "service/querypush/getDqlAnalyzeResult";
 
 }

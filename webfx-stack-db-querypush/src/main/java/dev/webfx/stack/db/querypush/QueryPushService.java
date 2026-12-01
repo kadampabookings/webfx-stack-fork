@@ -64,6 +64,14 @@ public final class QueryPushService {
         return getProvider().getSqlAnalyzeResult(statement);
     }
 
+    public static Boolean armDqlAnalyze(String dql, String runId) {
+        return getProvider().armDqlAnalyze(dql, runId);
+    }
+
+    public static SqlAnalyzeResultInfo getDqlAnalyzeResult(String dql, String runId) {
+        return getProvider().getDqlAnalyzeResult(dql, runId);
+    }
+
     /**
      * Drops one statement's analyze arm + captured plan (see
      * {@link QueryPushServiceProvider#resetSqlAnalyze(String)}).

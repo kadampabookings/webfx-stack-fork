@@ -9,6 +9,7 @@ import dev.webfx.stack.db.query.CompressionMetrics;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.QueryResult;
 import dev.webfx.stack.db.query.QueryService;
+import dev.webfx.stack.db.query.DqlAnalyzeRegistry;
 import dev.webfx.stack.db.query.SqlAnalyzeRegistry;
 import dev.webfx.stack.db.query.SqlExecutionMonitor;
 import dev.webfx.platform.util.Numbers;
@@ -648,6 +649,43 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
         return toAnalyzeInfo(SqlAnalyzeRegistry.get().getResult(statement, now), now);
     }
 
+    /**
+     * Arms a DQL statement so that the next run of it BY THIS CLIENT PROCESS is captured and explained.
+     *
+     * <p>The run id is not an argument the client sends: it is read from the arming call's own state, at
+     * the endpoint, on the caller's thread. A client that could name somebody else's run id could aim a
+     * capture at them.
+     */
+    @Override
+    public Boolean armDqlAnalyze(String dql, String runId) {
+        if (dql == null || dql.isBlank() || runId == null)
+            return false;
+        DqlAnalyzeRegistry.get().arm(dql, runId, System.currentTimeMillis());
+        Console.log("[Monitor] armDqlAnalyze armed a DQL statement for the next run by this client");
+        return true;
+    }
+
+    /**
+     * The captured plan for this DQL and this client's run, <b>removed as it is returned</b>.
+     *
+     * <p>Delivered once and forgotten, which is what keeps an answered analysis from being re-read, from
+     * catching a later occurrence, and from sitting in a registry for some future snapshot to ship.
+     */
+    @Override
+    public SqlAnalyzeResultInfo getDqlAnalyzeResult(String dql, String runId) {
+        if (dql == null || runId == null)
+            return new SqlAnalyzeResultInfo(null, "none", null, null, null, -1, null, null);
+        long now = System.currentTimeMillis();
+        DqlAnalyzeRegistry.Result r = DqlAnalyzeRegistry.get().takeResult(dql, runId, now);
+        if (r == null)
+            return new SqlAnalyzeResultInfo(null, DqlAnalyzeRegistry.get().isArmed(dql, runId) ? "armed" : "none",
+                                            null, dql, null, -1, null, null);
+        if (!r.ready())
+            return new SqlAnalyzeResultInfo(null, "pending", null, r.dqlStatement, null, -1, null, null);
+        return new SqlAnalyzeResultInfo(r.sql, "ready", r.planText, r.dqlStatement, r.parametersDisplay,
+                                        Math.max(0, now - r.atMillis), null, r.caller);
+    }
+
     @Override
     public Boolean resetSqlAnalyze(String statement) {
         // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
@@ -696,11 +734,14 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
     private static SqlAnalyzeResultInfo toAnalyzeInfo(SqlAnalyzeRegistry.Result r, long now) {
         switch (r.status) {
             case READY:
-                return new SqlAnalyzeResultInfo(r.statement, "ready", r.planText, r.dqlStatement, r.parametersDisplay, Math.max(0, now - r.atMillis), r.clientVersion);
+                // No caller on this path: the /monitor arm captures whoever runs the statement NEXT, which is
+                // the reason its parameters are shown as a count rather than as values. The DQL arm knows
+                // whose occurrence it took, because it waited for one particular run.
+                return new SqlAnalyzeResultInfo(r.statement, "ready", r.planText, r.dqlStatement, r.parametersDisplay, Math.max(0, now - r.atMillis), r.clientVersion, null);
             case PENDING:
-                return new SqlAnalyzeResultInfo(r.statement, "pending", null, null, null, -1, null);
+                return new SqlAnalyzeResultInfo(r.statement, "pending", null, null, null, -1, null, null);
             default:
-                return new SqlAnalyzeResultInfo(r.statement, "none", null, null, null, -1, null);
+                return new SqlAnalyzeResultInfo(r.statement, "none", null, null, null, -1, null, null);
         }
     }
 
