@@ -153,6 +153,18 @@ public final class ClientPath {
             return "This probe names a parameter the server alone may supply (one beginning 'caller.'), so the"
                    + " server would refuse it outright. The caller's own values are attached by the endpoint;"
                    + " a probe asks for them by writing the term in the statement, never by binding a value.";
+        // STRICTER THAN THE RULE ABOVE, and on purpose. 'caller.' is the prefix the server refuses; a DOT is
+        // the shape of every name the server resolves for itself rather than from a bound value --
+        // '?selectedEvent.name' is the KBS2 form, read through a domain reader. A client binding one is
+        // asking for something other than what it looks like, and this tool is the thing that measures read
+        // controls, so it holds itself to the narrower rule rather than to the one it is measuring.
+        String[] names = argument.getParameterNames();
+        if (names != null)
+            for (String name : names)
+                if (name != null && name.indexOf('.') >= 0)
+                    return "This probe names a dotted parameter ('" + name + "'). Those are resolved by the"
+                           + " server rather than bound by a client, so a value sent for one would not mean"
+                           + " what it appears to. Name a plain parameter, or write the term in the statement.";
         return null;
     }
 }

@@ -1,6 +1,7 @@
 package dev.webfx.stack.db.query.cli;
 
 import dev.webfx.stack.db.query.QueryArgument;
+import dev.webfx.stack.db.query.QueryArgumentBuilder;
 import dev.webfx.stack.db.query.QueryResult;
 import dev.webfx.stack.db.query.QueryService;
 
@@ -47,13 +48,23 @@ public final class DqlRunner {
      * does not evaluate expression terminals. That is the same thing the React clients say, and it tells the
      * server to compile expression fields to SQL rather than sending terminals back.
      *
-     * <p>No parameter NAMES are ever set. A client that names a parameter is refused outright if the name
-     * begins {@code caller.}, and this tool asks for caller values the only legitimate way: by writing the
-     * term in the statement and letting the endpoint attach the value. {@link ClientPath#refusalFor} is the
-     * floor under that.
+     * <p><b>Parameter names were once never set at all</b>, and the narrower rule that replaced it is worth
+     * stating because the old one was simpler. DQL has two parameter syntaxes and the window lets an
+     * operator type either, so a {@code ?event} statement has to be bindable or it cannot be run at all.
+     * What must not happen is a client supplying a value the SERVER alone may supply: a name beginning
+     * {@code caller.} is refused, and so — more strictly than the server requires — is any name containing a
+     * DOT, because {@code ?selectedEvent.name} is resolved through a domain reader rather than from a bound
+     * value. {@link ClientPath#refusalFor} is the floor under both, checked on every argument this class
+     * sends, and the caller values this tool asks about are still obtained the only legitimate way: by
+     * writing the term in the statement and letting the endpoint attach the value.
      */
     public QueryArgument argumentFor(String statement, Object[] parameters) {
-        return QueryArgument.builder()
+        return argumentFor(statement, parameters, null);
+    }
+
+    /** As {@link #argumentFor(String, Object[])}, naming the values when the statement used {@code ?name}. */
+    public QueryArgument argumentFor(String statement, Object[] parameters, String[] parameterNames) {
+        QueryArgumentBuilder builder = QueryArgument.builder()
             .setDataSourceId(dataSourceId)
             .setLanguage(DQL)
             .setStatement(statement)
@@ -62,13 +73,22 @@ public final class DqlRunner {
             // The builder defaults this to FALSE, which tells the server the client has the column names
             // cached - and this tool has no cache, so it would print 'col0' for every column it was asked to
             // show. A probe prints column names or it prints nothing useful.
-            .setSendMetadata(true)
-            .build();
+            .setSendMetadata(true);
+        // Left unset rather than set to null or an empty array: the server reads "named" from the presence
+        // of this array, and an empty one would claim a naming that is not there.
+        if (parameterNames != null && parameterNames.length > 0)
+            builder.setParameterNames(parameterNames);
+        return builder.build();
     }
 
     /** Runs a statement as written. */
     public DqlResult run(String statement, Object[] parameters) {
-        QueryArgument argument = argumentFor(statement, parameters);
+        return run(statement, parameters, null);
+    }
+
+    /** As {@link #run(String, Object[])}, naming the values when the statement used {@code ?name}. */
+    public DqlResult run(String statement, Object[] parameters, String[] parameterNames) {
+        QueryArgument argument = argumentFor(statement, parameters, parameterNames);
         String refusal = ClientPath.refusalFor(argument);
         if (refusal != null)
             throw new IllegalArgumentException(refusal);
