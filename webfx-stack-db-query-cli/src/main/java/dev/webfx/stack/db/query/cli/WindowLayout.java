@@ -8,12 +8,12 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * How the window was arranged last time: whether the model browser was showing, how wide, and how much
- * of the height the statement editor had.
+ * How the window was arranged last time: whether the model browser was showing, how wide, and where each
+ * of the two bars inside the window was left.
  *
  * <h3>Not a secret, and said so</h3>
  *
- * <p>This holds a boolean and two fractions. No statement, no hostname, no session — so unlike the pad of
+ * <p>This holds a boolean and three fractions. No statement, no hostname, no session — so unlike the pad of
  * statements beside it in {@code conf/} it is a plain readable file with no deny rule and no guard
  * pattern. A file in {@code conf/} looks sensitive by association, and the next person to add one should
  * be able to see which kind this is without opening it.
@@ -34,6 +34,7 @@ public final class WindowLayout {
     private static final String BROWSER_SHOWING = "browserShowing";
     private static final String BROWSER_WIDTH = "browserWidth";
     private static final String EDITOR_HEIGHT = "editorHeight";
+    private static final String CLASSES_HEIGHT = "classesHeight";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
@@ -44,6 +45,12 @@ public final class WindowLayout {
      * rows in a 700px window, so a window nobody has dragged opens looking as it did before the bar.
      */
     public static final double DEFAULT_EDITOR_HEIGHT = 0.27;
+
+    /**
+     * The share of the browser's height the class list starts with — half, which is what the list and the
+     * field table shared when they simply grew together.
+     */
+    public static final double DEFAULT_CLASSES_HEIGHT = 0.5;
 
     private final Path file;
 
@@ -86,22 +93,41 @@ public final class WindowLayout {
      * results pane — whichever vanished, the only way back is to find a divider you cannot see.
      */
     public double editorHeight() {
+        return fraction(EDITOR_HEIGHT, DEFAULT_EDITOR_HEIGHT);
+    }
+
+    /** One stored fraction, clamped to 0.1–0.85 so neither half of a bar can be lost to a broken file. */
+    private double fraction(String key, double fallback) {
         try {
-            double height = Double.parseDouble(read().getProperty(EDITOR_HEIGHT, ""));
-            if (Double.isNaN(height))
-                return DEFAULT_EDITOR_HEIGHT;
-            return Math.min(0.85, Math.max(0.1, height));
+            double value = Double.parseDouble(read().getProperty(key, ""));
+            if (Double.isNaN(value))
+                return fallback;
+            return Math.min(0.85, Math.max(0.1, value));
         } catch (NumberFormatException | NullPointerException e) {
-            return DEFAULT_EDITOR_HEIGHT;
+            return fallback;
         }
     }
 
-    /** Writes every fact. Failing to remember a layout is never worth failing anything else for. */
-    public void save(boolean browserShowing, double browserWidth, double editorHeight) {
+    /** The share of the browser's height the class list had, clamped like the editor's and for the same reason. */
+    public double classesHeight() {
+        return fraction(CLASSES_HEIGHT, DEFAULT_CLASSES_HEIGHT);
+    }
+
+    /**
+     * Writes every fact. Failing to remember a layout is never worth failing anything else for.
+     *
+     * <p>One writer rather than one per fact: all four are written at the same two moments — toggling the
+     * browser, and closing the window — and a second writer would be a second chance to write one and
+     * forget the others. The cost is three doubles in a row, which {@code WindowLayoutCheck} guards by
+     * round-tripping four DISTINCT values, so transposing any two of them fails there rather than on
+     * somebody's next launch.
+     */
+    public void save(boolean browserShowing, double browserWidth, double editorHeight, double classesHeight) {
         Properties properties = read();
         properties.setProperty(BROWSER_SHOWING, String.valueOf(browserShowing));
         properties.setProperty(BROWSER_WIDTH, String.valueOf(browserWidth));
         properties.setProperty(EDITOR_HEIGHT, String.valueOf(editorHeight));
+        properties.setProperty(CLASSES_HEIGHT, String.valueOf(classesHeight));
         try {
             Files.createDirectories(file.getParent());
             try (OutputStream out = Files.newOutputStream(file)) {

@@ -26,17 +26,17 @@ public final class WindowLayoutCheck {
         check("and no file was created by asking", !Files.exists(layout.file()));
 
         section("What was arranged comes back");
-        layout.save(false, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT);
+        layout.save(false, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT, WindowLayout.DEFAULT_CLASSES_HEIGHT);
         check("the directory was created", Files.isDirectory(conf));
         check("folded away", !layout.browserShowing());
         check("and the width it had", layout.browserWidth() == 0.45);
-        layout.save(true, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT);
+        layout.save(true, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT, WindowLayout.DEFAULT_CLASSES_HEIGHT);
         check("opening again is remembered too", layout.browserShowing());
 
         section("The width is kept even while it is hidden");
         // Remembering only "it was closed" would reopen at the default third: somebody who had narrowed
         // it to a sliver would get back a third of their screen, which is worse than not remembering.
-        layout.save(false, 0.12, WindowLayout.DEFAULT_EDITOR_HEIGHT);
+        layout.save(false, 0.12, WindowLayout.DEFAULT_EDITOR_HEIGHT, WindowLayout.DEFAULT_CLASSES_HEIGHT);
         check("still 0.12 while folded", layout.browserWidth() == 0.12);
 
         section("A broken file cannot trap anybody");
@@ -57,7 +57,7 @@ public final class WindowLayoutCheck {
         check("a window nobody dragged gets the default",
               new WindowLayout(Files.createTempDirectory("kbs-fresh").resolve("conf")).editorHeight()
               == WindowLayout.DEFAULT_EDITOR_HEIGHT);
-        layout.save(true, 0.3, 0.55);
+        layout.save(true, 0.3, 0.55, WindowLayout.DEFAULT_CLASSES_HEIGHT);
         check("a dragged bar is remembered", layout.editorHeight() == 0.55);
         check("and it is kept independently of the browser", layout.browserWidth() == 0.3);
 
@@ -76,12 +76,33 @@ public final class WindowLayoutCheck {
         check("a file with no editor height at all falls back too",
               layout.editorHeight() == WindowLayout.DEFAULT_EDITOR_HEIGHT);
 
+        section("The class list's share of the browser comes back too");
+        check("a window nobody dragged gets the default",
+              new WindowLayout(Files.createTempDirectory("kbs-fresh2").resolve("conf")).classesHeight()
+              == WindowLayout.DEFAULT_CLASSES_HEIGHT);
+        Files.writeString(layout.file(), "classesHeight=0.99\n");
+        check("a list that would swallow the fields is clamped", layout.classesHeight() == 0.85);
+        Files.writeString(layout.file(), "classesHeight=0\n");
+        check("and one dragged to nothing is clamped", layout.classesHeight() == 0.1);
+        Files.writeString(layout.file(), "classesHeight=sideways\n");
+        check("nonsense falls back", layout.classesHeight() == WindowLayout.DEFAULT_CLASSES_HEIGHT);
+
+        section("The four facts do not get crossed");
+        // FOUR DISTINCT VALUES on purpose. save() takes three doubles in a row, so transposing two of
+        // them is a one-character slip that would open somebody's window with the editor's fraction as
+        // the browser's width -- and with equal values in the fixtures, every assertion would still pass.
+        layout.save(false, 0.21, 0.32, 0.43);
+        check("the browser width is the browser width", layout.browserWidth() == 0.21);
+        check("the editor height is the editor height", layout.editorHeight() == 0.32);
+        check("the class list height is its own", layout.classesHeight() == 0.43);
+        check("and the flag is not one of the numbers", !layout.browserShowing());
+
         section("It holds nothing that needs protecting");
-        layout.save(true, 0.3, 0.4);
+        layout.save(true, 0.3, 0.4, 0.6);
         String contents = Files.readString(layout.file());
-        check("a boolean and two numbers, and nothing else",
+        check("a boolean and three numbers, and nothing else",
               contents.contains("browserShowing") && contents.contains("browserWidth")
-              && contents.contains("editorHeight")
+              && contents.contains("editorHeight") && contents.contains("classesHeight")
               && !contents.contains("select") && !contents.contains("wss://"));
 
         System.out.println();
