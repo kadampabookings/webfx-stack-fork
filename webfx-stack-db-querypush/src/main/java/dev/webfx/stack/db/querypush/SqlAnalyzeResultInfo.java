@@ -21,9 +21,10 @@ public final class SqlAnalyzeResultInfo {
     private final String dql;               // original DQL, null unless ready and DQL-derived
     private final String parameters;        // display of the captured parameters, may be null
     private final long capturedAgeMillis;   // ms since capture when ready, else -1
-    private final String clientVersion;     // client build version that ran the captured occurrence, null when unknown
+    private final String clientVersion;
+    private final String caller;           // whose occurrence was captured, coarsely; null when not recorded
 
-    public SqlAnalyzeResultInfo(String statement, String status, String plan, String dql, String parameters, long capturedAgeMillis, String clientVersion) {
+    public SqlAnalyzeResultInfo(String statement, String status, String plan, String dql, String parameters, long capturedAgeMillis, String clientVersion, String caller) {
         this.statement = statement;
         this.status = status;
         this.plan = plan;
@@ -31,6 +32,7 @@ public final class SqlAnalyzeResultInfo {
         this.parameters = parameters;
         this.capturedAgeMillis = capturedAgeMillis;
         this.clientVersion = clientVersion;
+        this.caller = caller;
     }
 
     public String getStatement() { return statement; }
@@ -41,4 +43,13 @@ public final class SqlAnalyzeResultInfo {
     public long getCapturedAgeMillis() { return capturedAgeMillis; }
     /** Client build version that ran the captured occurrence (READY only), or null when unknown. */
     public String getClientVersion() { return clientVersion; }
+
+    /**
+     * Who the server captured this occurrence for, coarsely — a principal type and an arm, never an id.
+     *
+     * <p>It exists because a plan and an identity have to be shown together: the whole point of analysing
+     * as one caller rather than another is the scope in the SQL, and a plan presented without saying whose
+     * it is invites the reader to assume it is theirs. Null for a capture taken before this was recorded.
+     */
+    public String getCaller() { return caller; }
 }

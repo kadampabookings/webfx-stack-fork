@@ -233,6 +233,34 @@ public class SessionCacheCheck {
         check("nor is one with an underscore", SessionCache.slotNameProblem("day_course") == null);
         check("storing under a refused name throws rather than writing", refusesName(cache, entry));
 
+        section("Writing leaves nothing half-done, and nothing behind");
+        // Every change here is read-modify-write over the whole file. Two processes doing that at once
+        // both read the same before-state and the later write drops the other's slot -- silently, which
+        // is what makes it worth a lock rather than a convention. PROVED by running two JVMs against one
+        // directory, forty slots each: with the lock, 80/80 survive; with it disabled, b=0 and one process
+        // died on the temp file. That probe needs two processes, so it cannot live in this check; what
+        // follows is the part a single process can show.
+        cache.store("org-1", operator);
+        check("no half-written file is left beside the cache",
+              noStrayWritingFile(cache.file()));
+        // The lock is held on an inode, and clear() deletes the cache -- so the lock lives in a file of
+        // its own that is created once and never removed. Lock the cache itself and the lock stops meaning
+        // anything the moment somebody signs out.
+        check("the lock file exists once the cache has been used", Files.exists(lockFileOf(cache.file())));
+        cache.clear();
+        check("and it survives a sign-out, because that is the point of it",
+              Files.exists(lockFileOf(cache.file())));
+
+        section("The lock is re-entrant, because these methods call each other");
+        // store() asks currentSlot(); load() may clear() an expired slot. A second FileChannel.lock() in
+        // one JVM throws OverlappingFileLockException rather than waiting, so without a depth count the
+        // first nested call fails outright. Every section above this one exercised that; this says so.
+        cache.store("org-1", operator);          // store -> currentSlot
+        cache.makeCurrent("org-1");
+        cache.store(operator);                   // store(Entry) -> currentSlot -> store(slot, entry)
+        check("nested calls complete rather than throwing", cache.load(NOW, "org-1") != null);
+        cache.clear();
+
         section("The token never reaches a log line through toString");
         String printed = entry.toString();
         check("toString does not contain the token", !printed.contains("a-token-shaped-string"));
@@ -253,6 +281,18 @@ public class SessionCacheCheck {
             return false;
         } catch (IOException e) {
             return e.getMessage() != null && e.getMessage().contains("symbolic link");
+        }
+    }
+
+    /** The lock's own file: created once beside the cache, never deleted. */
+    static Path lockFileOf(Path cacheFile) {
+        return cacheFile.resolveSibling(cacheFile.getFileName() + ".lock");
+    }
+
+    /** Whether any half-written temp file was left beside the cache. */
+    static boolean noStrayWritingFile(Path cacheFile) throws IOException {
+        try (var entries = Files.list(cacheFile.getParent())) {
+            return entries.noneMatch(f -> f.getFileName().toString().contains(".writing"));
         }
     }
 

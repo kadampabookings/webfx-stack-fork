@@ -11,6 +11,7 @@ import dev.webfx.stack.db.datasource.ConnectionDetails;
 import dev.webfx.stack.db.datasource.LocalDataSource;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.QueryResult;
+import dev.webfx.stack.db.query.DqlAnalyzeRegistry;
 import dev.webfx.stack.db.query.SqlAnalyzeRegistry;
 import dev.webfx.stack.db.query.SqlExecutionMonitor;
 import dev.webfx.stack.db.query.spi.QueryServiceProvider;
@@ -21,6 +22,7 @@ import dev.webfx.stack.db.submit.listener.SubmitListenerService;
 import dev.webfx.stack.db.submit.spi.SubmitServiceProvider;
 import dev.webfx.stack.session.state.AuditActorRegistry;
 import dev.webfx.stack.session.state.RestrictedPrincipalRegistry;
+import dev.webfx.stack.session.state.StateAccessor;
 import dev.webfx.stack.session.state.ThreadLocalStateHolder;
 import dev.webfx.stack.session.state.TransactionPreambleRegistry;
 import io.vertx.core.net.ClientSSLOptions;
@@ -113,10 +115,10 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
     @Override
     public Future<QueryResult> executeQuery(QueryArgument argument) {
         Object runId = ThreadLocalStateHolder.getRunId();
-        Boolean backoffice = callerBackoffice(runId);
+        CallerFacts caller = callerFacts(runId);
         // shedWhenBusy => the queue rejects fast ("ServerBusy" error) instead of queueing when at
         // capacity — the caller marked this query as an optional revalidation with a cached fallback.
-        return asyncQueue.addAsyncOperation(argument, argument.getPriority(), coalescingKey(argument, runId), arg -> executeQueryNow(arg, backoffice), argument.isShedWhenBusy());
+        return asyncQueue.addAsyncOperation(argument, argument.getPriority(), coalescingKey(argument, runId), arg -> executeQueryNow(arg, caller), argument.isShedWhenBusy());
     }
 
     /**
@@ -173,10 +175,10 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
         return arr != null && arr.length > 0 ? arr[0].getStatement() : null;
     }
 
-    private Future<QueryResult> executeQueryNow(QueryArgument argument, Boolean backoffice) {
+    private Future<QueryResult> executeQueryNow(QueryArgument argument, CallerFacts caller) {
         long t0 = System.currentTimeMillis();
         long t0n = System.nanoTime();
-        return toWebfxFuture(withConnection(pool, connection -> executeConnectionQuery(connection, argument, backoffice)))
+        return toWebfxFuture(withConnection(pool, connection -> executeConnectionQuery(connection, argument, caller)))
             .onFailure(e -> log("⛔️ ERROR with executeQuery(" + argument + "): " + e.getMessage()))
             .onSuccess(x -> { // Just for time report
                 if (LOG_TIMINGS) {
@@ -184,7 +186,7 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
                     log((executionTimeMillis < SQL_OPERATION_WARNING_MILLIS ? "" : "⚠️ WARNING: ") + "Query executed in " + executionTimeMillis + "ms: " + argument);
                 }
             })
-            .onComplete(ar -> recordCompletion(t0n, ar, argument.getStatement(), backoffice));
+            .onComplete(ar -> recordCompletion(t0n, ar, argument.getStatement(), caller.backoffice()));
     }
 
     @Override
@@ -196,16 +198,16 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
         int priority = arr.length > 0 ? arr[0].getPriority() : QueryArgument.STANDARD_PRIORITY;
         Object runId = ThreadLocalStateHolder.getRunId();
         Object key = arr.length > 0 ? coalescingKey(arr[0], runId) : null;
-        Boolean backoffice = callerBackoffice(runId);
-        return asyncQueue.addAsyncOperation(batch, priority, key, b -> executeQueryBatchNow(b, backoffice));
+        CallerFacts caller = callerFacts(runId);
+        return asyncQueue.addAsyncOperation(batch, priority, key, b -> executeQueryBatchNow(b, caller));
     }
 
-    private Future<Batch<QueryResult>> executeQueryBatchNow(Batch<QueryArgument> batch, Boolean backoffice) {
+    private Future<Batch<QueryResult>> executeQueryBatchNow(Batch<QueryArgument> batch, CallerFacts caller) {
         long t0 = System.currentTimeMillis();
         long t0n = System.nanoTime();
         return toWebfxFuture(withConnection(pool, connection ->
             toVertxFuture(batch.executeSerial(QueryResult[]::new, arg ->
-                toWebfxFuture(executeConnectionQuery(connection, arg, backoffice))))
+                toWebfxFuture(executeConnectionQuery(connection, arg, caller))))
         ))
             .onFailure(e -> log("⛔️ ERROR with executeQueryBatch(" + batch + "): " + e.getMessage()))
             .onSuccess(x -> { // Just for time report
@@ -214,17 +216,17 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
                     log((executionTimeMillis < SQL_OPERATION_WARNING_MILLIS ? "" : "⚠️ WARNING: ") + "Query batch executed in " + executionTimeMillis + "ms");
                 }
             })
-            .onComplete(ar -> recordCompletion(t0n, ar, firstStatementOf(batch.getArray()), backoffice));
+            .onComplete(ar -> recordCompletion(t0n, ar, firstStatementOf(batch.getArray()), caller.backoffice()));
     }
 
-    private io.vertx.core.Future<QueryResult> executeConnectionQuery(SqlConnection connection, QueryArgument argument, Boolean backoffice) {
+    private io.vertx.core.Future<QueryResult> executeConnectionQuery(SqlConnection connection, QueryArgument argument, CallerFacts caller) {
         // Register this actual SQL execution in the monitor (statement + cancel handle + caller origin),
         // for the /monitor in-flight list + per-statement rollup; deregister on completion.
-        long monId = SqlExecutionMonitor.get().onStart(monitorKind, argument.getStatement(), pgCancelHandle(connection), backoffice);
+        long monId = SqlExecutionMonitor.get().onStart(monitorKind, argument.getStatement(), pgCancelHandle(connection), caller.backoffice());
         // If an admin armed this statement for analyze, capture its real params and EXPLAIN it
         // (separate connection — the real query below is untouched). Reads only, by construction:
         // this is the query path (monitorKind == READ); the submit path never analyzes.
-        maybeAnalyzeQuery(argument);
+        maybeAnalyzeQuery(argument, caller);
         return connection
             .preparedQuery(argument.getStatement())
             .execute(tupleFromArguments(argument.getParameters()))
@@ -239,6 +241,65 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
     }
 
     /**
+     * What the caller's thread knew, read at the service entry because that is the last place it exists.
+     *
+     * <p>A carrier rather than four parameters, and the reason it exists at all is worth stating: every
+     * value in it is unreadable by the time the work runs. The queue detaches the call from the caller's
+     * thread, and the connection is acquired asynchronously after that, so anything decided from the
+     * caller's state must be decided HERE — a lesson this file has already taught twice, once for the
+     * back-office flag and once for the client version.
+     *
+     * @param analyzeCaller a coarse description of who ran it, for a captured plan to be shown beside —
+     *                      the principal's TYPE and arm, never an id or an address, since a capture is read
+     *                      by somebody other than the person it is about
+     */
+    private record CallerFacts(Boolean backoffice, String clientVersion, String runId, String analyzeCaller) {
+    }
+
+    private static CallerFacts callerFacts(Object runId) {
+        return new CallerFacts(
+            callerBackoffice(runId),
+            ThreadLocalStateHolder.getClientVersion(),
+            runId == null ? null : runId.toString(),
+            // Only when an analysis is waiting: describing the caller is a few reads, and nothing wants
+            // the answer the rest of the time.
+            DqlAnalyzeRegistry.get().hasArmed() ? describeCaller() : null);
+    }
+
+    /**
+     * Who is asking, coarsely: enough to tell a guest from a member from nobody, and no more.
+     *
+     * <h3>The arm comes from the VERIFIED audience, and says so when there is none</h3>
+     *
+     * <p>The first version read {@code ThreadLocalStateHolder.isBackoffice()}, which is the flag the CLIENT
+     * asserts and which "returns false if not specified". The React back office sends it on every message
+     * and the CLI never does, so a back-office session from the CLI was captured and labelled
+     * "(front-office)" — a plausible wrong answer, presented beside a plan, in a tool whose whole purpose is
+     * that the answer and the identity agree. Seen on staging on 2026-12-01, on the first plan it ever
+     * returned.
+     *
+     * <p>{@code getVerifiedBackoffice} is what the server read out of the token rather than what the caller
+     * claimed. Null means the state carries no verified audience — an anonymous run, or a client that sent
+     * none — and that is said aloud rather than rounded down to front-office.
+     */
+    private static String describeCaller() {
+        Object state = ThreadLocalStateHolder.getThreadLocalState();
+        Object userId = StateAccessor.getUserId(state);
+        String who = userId == null ? "anonymous" : userId.getClass().getSimpleName();
+        Boolean backoffice = StateAccessor.getVerifiedBackoffice(state);
+        return who + (backoffice == null ? " (arm not stated)"
+                      : backoffice ? " (back-office)" : " (front-office)");
+    }
+
+    /**
+     * How long an armed {@code EXPLAIN (ANALYZE, BUFFERS)} may run before Postgres cancels it.
+     *
+     * <p>Seconds, not minutes: an administrator pressing Analyze is asking a question, not starting a
+     * job, and a plan that needs longer than this to capture has already answered it.
+     */
+    private static final int ANALYZE_TIMEOUT_MILLIS = 15_000;
+
+    /**
      * If {@code argument}'s statement was armed for analysis (via {@link SqlAnalyzeRegistry}), run
      * {@code EXPLAIN (ANALYZE, BUFFERS)} on it with these real parameters on a fresh pool connection
      * and store the plan for the /monitor poll to collect. Fire-and-forget: it never affects the
@@ -247,13 +308,13 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
      * the server's own — the arm only matches statements the server actually runs — so this never
      * runs arbitrary SQL.
      */
-    private void maybeAnalyzeQuery(QueryArgument argument) {
-        SqlAnalyzeRegistry registry = SqlAnalyzeRegistry.get();
-        if (!registry.hasArmed()) // hot-path guard: no map lookup when nothing is armed
+    private void maybeAnalyzeQuery(QueryArgument argument, CallerFacts caller) {
+        SqlAnalyzeRegistry sqlRegistry = SqlAnalyzeRegistry.get();
+        DqlAnalyzeRegistry dqlRegistry = DqlAnalyzeRegistry.get();
+        boolean sqlArmed = sqlRegistry.hasArmed(), dqlArmed = dqlRegistry.hasArmed();
+        if (!sqlArmed && !dqlArmed) // hot-path guard: two volatile reads when nothing is armed
             return;
         String statement = argument.getStatement();
-        if (!registry.claimIfArmed(statement, System.currentTimeMillis()))
-            return;
         Object[] parameters = argument.getParameters();
         // Captured and shown to whoever reads the analyze results, which records the parameters of
         // whoever ran the statement next - so the values here are somebody else's data. Count only.
@@ -261,12 +322,44 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
         // The original DQL this SQL was compiled from (server-side only, via the transient
         // original-argument chain the DQL interceptor sets); null when the query wasn't DQL-derived.
         String dql = dqlStatementOf(argument);
-        // The client build version of the caller that ran THIS occurrence — read now (the thread-local
-        // caller state won't survive the async EXPLAIN below). Null for an older client or a
-        // server-internal run (e.g. a push refresh with no client caller). Lets the admin tell whether
-        // a still-slow query is coming from an old client (temporary, until rollout) or the latest one.
-        String clientVersion = ThreadLocalStateHolder.getClientVersion();
-        withConnection(pool, c -> c.preparedQuery("EXPLAIN (ANALYZE, BUFFERS) " + statement).execute(tupleFromArguments(parameters)))
+        long now = System.currentTimeMillis();
+
+        // THE /monitor ARM, which names the exact SQL. First because it is the older contract, and at most
+        // one capture per occurrence: two EXPLAIN ANALYZEs of one statement would double its cost for an
+        // answer nobody asked twice.
+        if (sqlArmed && sqlRegistry.claimIfArmed(statement, now)) {
+            explain(statement, parameters, plan -> sqlRegistry.storeResult(
+                statement, dql, parametersDisplay, plan, caller.clientVersion(), System.currentTimeMillis()));
+            return;
+        }
+
+        // THE DQL ARM, which cannot name the SQL in advance because the SQL is what the scope makes of it —
+        // and that is the thing being measured. Keyed on the arming client's run id so that a stranger
+        // running the same statement cannot claim it; see DqlAnalyzeRegistry.
+        if (dqlArmed && dql != null && caller.runId() != null
+            && dqlRegistry.claimIfArmed(dql, caller.runId(), now)) {
+            explain(statement, parameters, plan -> dqlRegistry.storeResult(
+                dql, caller.runId(), statement, parametersDisplay, plan, caller.analyzeCaller(),
+                System.currentTimeMillis()));
+        }
+    }
+
+    /**
+     * Runs {@code EXPLAIN (ANALYZE, BUFFERS)} on a statement the server itself produced, and hands the text
+     * to {@code sink}. Fire-and-forget: it never affects the real query, which runs on its own connection.
+     *
+     * <p>IN A TRANSACTION, AND BOUNDED. EXPLAIN ANALYZE executes the statement, so a pathological plan runs
+     * until it finishes — this system has had a runaway self-join sit ACTIVE for days, which is why
+     * /monitor has an in-flight panel and a cancel action at all. SET LOCAL is the only form that reverts
+     * with the connection rather than leaking the setting back to the pool, and it requires a transaction:
+     * outside one it warns and leaves the timeout at 0, doing nothing at all while looking identical in the
+     * code. A plan that cannot be captured inside the window is itself the finding, and is stored as one.
+     */
+    private void explain(String statement, Object[] parameters, java.util.function.Consumer<String> sink) {
+        withTransaction(pool, c -> c
+            .query("SET LOCAL statement_timeout = " + ANALYZE_TIMEOUT_MILLIS).execute()
+            .compose(ignored -> c.preparedQuery("EXPLAIN (ANALYZE, BUFFERS) " + statement)
+                .execute(tupleFromArguments(parameters))))
             .onComplete(ar -> {
                 String plan;
                 if (ar.succeeded()) {
@@ -278,7 +371,7 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
                     plan = "EXPLAIN failed: " + ar.cause();
                     log("⚠️ WARNING: analyze EXPLAIN failed for statement: " + statement + " — " + ar.cause());
                 }
-                registry.storeResult(statement, dql, parametersDisplay, plan, clientVersion, System.currentTimeMillis());
+                sink.accept(plan);
             });
     }
 

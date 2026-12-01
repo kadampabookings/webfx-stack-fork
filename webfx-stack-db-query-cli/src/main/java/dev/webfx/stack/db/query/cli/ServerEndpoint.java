@@ -24,6 +24,87 @@ public record ServerEndpoint(String host, int port, boolean ssl) {
     public static final String SSL_VARIABLE = "BUS_SERVER_SSL";
 
     /**
+     * The same text with a scheme supplied when it has none — {@code wss://} unless the host is local.
+     *
+     * <h3>Why {@link #parse} still refuses to guess, and this exists beside it</h3>
+     *
+     * <p>Guessing a scheme is not a typing convenience, it is a choice about encryption: answering
+     * {@code ws://} for a remote host would send a session token across the internet in clear. That is
+     * why {@code parse} refuses a scheme-less value outright, and why it goes on refusing.
+     *
+     * <p>So the guess is made explicitly, and only in the safe direction. Anything that is not visibly a
+     * local host gets {@code wss://}; {@code localhost}, a loopback address and the {@code .localhost} and
+     * {@code .test} names get {@code ws://}, because that is where a development server actually is and
+     * assuming TLS there would fail to connect rather than fail safe.
+     *
+     * <p>A window types this often and a command line types it once into a script, so the window uses this
+     * and the terminal's {@code --server} does not. That difference is deliberate rather than drift: a
+     * flag that quietly rewrote what somebody wrote down is a worse trade than one extra prefix.
+     *
+     * @return the text with a scheme, or the text unchanged when it already had one, or null for nothing
+     */
+    public static String assumeScheme(String typed) {
+        if (typed == null || typed.isBlank())
+            return null;
+        String text = typed.trim();
+        if (text.contains("://"))
+            return text;
+        // A host holds no whitespace. Worth refusing explicitly: before a scheme was ever assumed, a
+        // value like "nonsense host" was refused for having no scheme at all, and supplying one for it
+        // would turn a clear "that is not a server" into a connection attempt to a host that cannot exist.
+        for (int i = 0; i < text.length(); i++)
+            if (Character.isWhitespace(text.charAt(i)))
+                return null;
+        String host = text;
+        int colon = text.lastIndexOf(':');
+        // Only a SINGLE colon separates a host from a port; several mean an IPv6 address, which has no
+        // port here and must not be cut in half.
+        if (colon > 0 && text.indexOf(':') == colon)
+            host = text.substring(0, colon);
+        String lower = host.toLowerCase();
+        boolean local = lower.equals("localhost") || lower.equals("127.0.0.1") || lower.equals("::1")
+                        || lower.endsWith(".localhost") || lower.endsWith(".test");
+        return (local ? "ws://" : "wss://") + text;
+    }
+
+    /**
+     * What kind of place this is: {@code local}, {@code staging}, or the host itself for anything else.
+     *
+     * <h3>Here rather than in one front end, because both have to agree</h3>
+     *
+     * <p>The terminal uses it to mark a slot that is neither staging nor local, and the window to decide
+     * whether copying rows out needs asking about first. Two copies of "is this production" is the one
+     * duplication that must not happen: if they ever disagreed, one front end would warn and the other
+     * would not, and the quiet one would be the one somebody was using.
+     *
+     * <p><b>It recognises, it does not classify.</b> Anything not visibly local and not visibly staging
+     * answers with its own hostname, and callers treat that as "unrecognised", not as "production". That
+     * is deliberate: a tool that decided what production IS would be wrong the first time somebody stood
+     * up a second environment, and wrong in the direction of saying nothing.
+     */
+    public static String hostLabel(String server) {
+        if (server == null)
+            return "?";
+        ServerEndpoint endpoint = parse(server);
+        String host = endpoint == null ? server : endpoint.host();
+        if (host == null)
+            return "?";
+        String lower = host.toLowerCase();
+        if (lower.equals("localhost") || lower.equals("127.0.0.1") || lower.equals("::1")
+            || lower.endsWith(".localhost") || lower.endsWith(".test"))
+            return "local";
+        if (lower.contains("staging"))
+            return "staging";
+        return host;
+    }
+
+    /** Whether this host is one of the two recognisable kinds. Everything else is treated as the real thing. */
+    public static boolean isRecognisedEnvironment(String server) {
+        String label = hostLabel(server);
+        return "staging".equals(label) || "local".equals(label);
+    }
+
+    /**
      * The endpoint this URL names, or null when it names none.
      *
      * <p>Accepts what an operator would paste: {@code wss://host}, {@code ws://host:8080}, and the http forms

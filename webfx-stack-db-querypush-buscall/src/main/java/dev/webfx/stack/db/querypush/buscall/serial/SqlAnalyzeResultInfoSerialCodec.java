@@ -15,6 +15,7 @@ public final class SqlAnalyzeResultInfoSerialCodec extends SerialCodecBase<SqlAn
     private static final String PARAMETERS_KEY = "parameters";
     private static final String CAPTURED_AGE_MILLIS_KEY = "capturedAgeMillis";
     private static final String CLIENT_VERSION_KEY = "clientVersion";
+    private static final String CALLER_KEY = "caller";
 
     public SqlAnalyzeResultInfoSerialCodec() {
         super(SqlAnalyzeResultInfo.class, CODEC_ID);
@@ -29,6 +30,7 @@ public final class SqlAnalyzeResultInfoSerialCodec extends SerialCodecBase<SqlAn
         encodeString(serial, PARAMETERS_KEY,          arg.getParameters());
         encodeLong(  serial, CAPTURED_AGE_MILLIS_KEY, arg.getCapturedAgeMillis());
         encodeString(serial, CLIENT_VERSION_KEY,      arg.getClientVersion());
+        encodeString(serial, CALLER_KEY,              arg.getCaller());
     }
 
     @Override
@@ -40,7 +42,8 @@ public final class SqlAnalyzeResultInfoSerialCodec extends SerialCodecBase<SqlAn
             decodeString(serial, DQL_KEY),
             decodeString(serial, PARAMETERS_KEY),
             orMinusOne(decodeLong(serial, CAPTURED_AGE_MILLIS_KEY)),
-            decodeString(serial, CLIENT_VERSION_KEY));
+            decodeString(serial, CLIENT_VERSION_KEY),
+            decodeString(serial, CALLER_KEY));
     }
 
     private static long orMinusOne(Long l) {

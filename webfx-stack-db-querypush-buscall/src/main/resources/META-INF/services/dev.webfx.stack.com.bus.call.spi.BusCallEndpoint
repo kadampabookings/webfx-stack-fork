@@ -1,4 +1,6 @@
 dev.webfx.stack.db.querypush.buscall.ArmSqlAnalyzeMethodEndpoint
+dev.webfx.stack.db.querypush.buscall.ArmDqlAnalyzeMethodEndpoint
+dev.webfx.stack.db.querypush.buscall.GetDqlAnalyzeResultMethodEndpoint
 dev.webfx.stack.db.querypush.buscall.CancelSqlQueryMethodEndpoint
 dev.webfx.stack.db.querypush.buscall.ExecuteQueryPushMethodEndpoint
 dev.webfx.stack.db.querypush.buscall.GetDatabaseHealthInfoMethodEndpoint

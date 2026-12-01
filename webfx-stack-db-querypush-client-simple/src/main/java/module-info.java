@@ -4,6 +4,7 @@ module webfx.stack.db.querypush.client.simple {
 
     // Direct dependencies modules
     requires webfx.platform.boot;
+    requires webfx.platform.meta;
     requires webfx.stack.com.bus;
     requires webfx.stack.db.querypush;
     requires webfx.stack.db.querypush.client;

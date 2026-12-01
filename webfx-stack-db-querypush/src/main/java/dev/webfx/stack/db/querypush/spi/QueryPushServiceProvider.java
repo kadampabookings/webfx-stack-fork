@@ -74,6 +74,24 @@ public interface QueryPushServiceProvider {
      * <p>
      * Deliberately NOT defaulted (like {@link #getMonitorInfo()}) so decorators must delegate.
      */
+    /**
+     * Arms a DQL statement so the next run of it by {@code runId} is captured and explained.
+     *
+     * <p>DEFAULT null, so that a provider which does not analyse — every client-side one — needs no edit:
+     * the endpoint turns null into a failed call, as it does for the statement-keyed pair above.
+     *
+     * <p>{@code runId} is read by the ENDPOINT from the arming call's own state, never sent by the client:
+     * a client able to name somebody else's run id could aim a capture at them.
+     */
+    default Boolean armDqlAnalyze(String dql, String runId) {
+        return null;
+    }
+
+    /** The captured plan for that pair, removed as it is returned. Default null: see {@link #armDqlAnalyze}. */
+    default SqlAnalyzeResultInfo getDqlAnalyzeResult(String dql, String runId) {
+        return null;
+    }
+
     Boolean resetSqlAnalyze(String statement);
 
     /**

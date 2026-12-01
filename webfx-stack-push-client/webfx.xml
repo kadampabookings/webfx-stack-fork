@@ -6,9 +6,11 @@
     </exported-packages>
 
     <dependencies>
-        <used-by-source-modules>
-            <undetected-module>javafx-base</undetected-module>
-        </used-by-source-modules>
+        <!-- javafx-base was declared here as an undetected module, for the FXConnected call that told this
+             client when the connection came back. That moved to BusHook.handleOpened, which is the same
+             signal without a toolkit, so nothing in this module touches JavaFX any more. Leaving the
+             declaration would keep every headless client requiring a kit it never uses. -->
+        <used-by-source-modules/>
     </dependencies>
 
 </project>

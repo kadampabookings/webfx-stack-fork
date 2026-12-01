@@ -342,6 +342,13 @@ final class VertxBus implements Bus {
         return this;
     }
 
+    @Override
+    public Registration addHook(BusHook busHook) {
+        // As setHook above: hooks are a client-side concern, and nothing on the server installs one. The
+        // registration is real so that a caller can always unregister without checking which bus it got.
+        return () -> {};
+    }
+
     public <T> Registration register(boolean local, String address, Handler<Message<T>> handler) {
         if (!local)
             networkEndpoints.add(address);

@@ -33,6 +33,46 @@ final class VertxHttpRouterConfigurator {
     // load-balancer readiness signal (e.g. AWS ALB target group health check).
     static volatile boolean serverReady = false;
 
+    /**
+     * Which build is answering — the deploy's {@code APP_BUILD_TIMESTAMP}, read once.
+     *
+     * <p>Null where it is unset, which is every local run, so a developer's {@code /health} is exactly
+     * what it has always been.
+     */
+    private static final String BUILD_STAMP = readBuildStamp();
+
+    private static String readBuildStamp() {
+        try {
+            String stamp = System.getenv("APP_BUILD_TIMESTAMP");
+            return stamp == null || stamp.isEmpty() ? null : stamp;
+        } catch (Throwable t) {
+            // Readiness must not depend on being allowed to read the environment.
+            return null;
+        }
+    }
+
+    /**
+     * The readiness word on the FIRST line, the build on a second.
+     *
+     * <h3>Why a second line and not "OK 2026-…"</h3>
+     *
+     * <p>This endpoint gates deploys: an ALB target group and the deploy's own probe both decide on it,
+     * and the probe prints the body when it gives up, where a {@code WAITING:} prefix names the gate a
+     * human then reads. Anything that parses the first token or the first line must go on seeing exactly
+     * what it saw before, so the build goes below it and nothing above it moves.
+     *
+     * <h3>Why it is here at all</h3>
+     *
+     * <p>Because "is my code actually running?" took an hour to answer on 2026-11-30. A fix was committed,
+     * pushed, built and deployed; the symptom did not change; and ruling the deploy in or out meant
+     * reading a build log, a migration table and finally a number on the back office's /monitor page. The
+     * server knew the answer the whole time. One request gets it now — for a person, for CI, and for the
+     * next deploy that looks like it did not take.
+     */
+    static String healthBody(String status, String buildStamp) {
+        return buildStamp == null || buildStamp.isEmpty() ? status : status + "\nbuild " + buildStamp;
+    }
+
     static Router initialiseRouter() {
         Vertx vertx = VertxInstance.getVertx();
         Router router = Router.router(vertx);
@@ -51,11 +91,13 @@ final class VertxHttpRouterConfigurator {
         router.route(HttpMethod.GET, "/health").handler(routingContext -> {
             boolean listening = serverReady;
             boolean ready = listening && ApplicationReadiness.areAllGatesReady();
+            String status = ready ? "OK"
+                : !listening ? "STARTING" : "WAITING: " + ApplicationReadiness.pendingGateNames();
             routingContext.response()
                 .putHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
                 .putHeader("Content-Type", "text/plain; charset=UTF-8")
                 .setStatusCode(ready ? 200 : 503)
-                .end(ready ? "OK" : !listening ? "STARTING" : "WAITING: " + ApplicationReadiness.pendingGateNames());
+                .end(healthBody(status, BUILD_STAMP));
         });
 
         // The session store to use

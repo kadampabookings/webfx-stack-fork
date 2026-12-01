@@ -2,8 +2,13 @@ package dev.webfx.stack.db.query.cli;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
@@ -133,6 +138,75 @@ public final class SessionCache {
         return file;
     }
 
+    // ------------------------------------------------------- one writer at a time, across processes
+
+    /**
+     * Runs an action with this machine's cache lock held, so two programs cannot lose each other's work.
+     *
+     * <h3>What goes wrong without it</h3>
+     *
+     * <p>Every change here is read-modify-write: read the whole file, alter one slot, write the whole file
+     * back. Two processes doing that at once both read the same before-state and the second write wins
+     * entirely — the first one's slot is gone, with no error anywhere and nothing in the file to say a
+     * write was lost. It mattered little while one terminal was the only caller; it stops being theoretical
+     * the moment a window and a terminal are open together, which is the point of having both.
+     *
+     * <h3>Why a separate lock file</h3>
+     *
+     * <p>The cache itself is deleted and recreated by {@code clear()}, and a lock is held on an inode
+     * rather than a name: lock the cache and the lock stops meaning anything the moment somebody removes
+     * it. The {@code .lock} beside it is created once and never deleted, so the thing being locked
+     * outlives everything it protects. It holds nothing, which is why it needs no rules of its own —
+     * though it is covered by the same deny pattern anyway, being named after the file it guards.
+     *
+     * <h3>Re-entrant within the JVM, because these methods call each other</h3>
+     *
+     * <p>{@code store()} asks {@code currentSlot()}, {@code load()} may {@code clear()} an expired slot. A
+     * second {@code FileChannel.lock()} in one JVM throws {@code OverlappingFileLockException} rather than
+     * waiting, so the depth count is not a nicety: without it the first nested call fails. Static rather
+     * than per-instance for the same reason — this tool makes a new {@code SessionCache} wherever it needs
+     * one, and they are all the same file.
+     *
+     * <p>Not thread-safe, and deliberately not made so: every caller here is one command on one thread,
+     * and a lock that pretended otherwise would invite a design this tool does not have.
+     */
+    private static int lockDepth;
+    private static FileChannel lockChannel;
+    private static FileLock heldLock;
+
+    private interface CacheAction<T> {
+        T run() throws IOException;
+    }
+
+    private <T> T locked(CacheAction<T> action) throws IOException {
+        if (lockDepth == 0) {
+            Files.createDirectories(file.getParent());
+            Path lockFile = file.resolveSibling(file.getFileName() + ".lock");
+            if (!Files.exists(lockFile))
+                try {
+                    Files.createFile(lockFile, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
+                } catch (FileAlreadyExistsException e) {
+                    // Another process won the create; it is an empty file either way.
+                }
+            lockChannel = FileChannel.open(lockFile, StandardOpenOption.WRITE);
+            heldLock = lockChannel.lock();   // Blocks; the OS releases it if this process dies holding it.
+        }
+        lockDepth++;
+        try {
+            return action.run();
+        } finally {
+            if (--lockDepth == 0) {
+                try {
+                    heldLock.release();
+                } finally {
+                    lockChannel.close();
+                    heldLock = null;
+                    lockChannel = null;
+                }
+            }
+        }
+    }
+
     /**
      * Why this is not a usable slot name, or null when it is.
      *
@@ -168,11 +242,15 @@ public final class SessionCache {
      * seeing, and using it would be the thing this guards against.
      */
     public Entry load(long nowMillis) throws IOException {
-        return load(nowMillis, currentSlot());
+        return locked(() -> load(nowMillis, currentSlot()));
     }
 
     /** One named slot's session, or null. {@link #load(long)} with the current slot's name. */
     public Entry load(long nowMillis, String slot) throws IOException {
+        return locked(() -> loadHoldingLock(nowMillis, slot));
+    }
+
+    private Entry loadHoldingLock(long nowMillis, String slot) throws IOException {
         Properties properties = read();
         if (properties == null)
             return null;
@@ -203,6 +281,10 @@ public final class SessionCache {
      * reorders itself between two readings is one nobody trusts.
      */
     public List<Slot> slots(long nowMillis) throws IOException {
+        return locked(() -> slotsHoldingLock(nowMillis));
+    }
+
+    private List<Slot> slotsHoldingLock(long nowMillis) throws IOException {
         Properties properties = read();
         if (properties == null)
             return List.of();
@@ -225,8 +307,10 @@ public final class SessionCache {
 
     /** Which slot the one-shot commands present. Named even when its session has gone — see {@link #clear(String)}. */
     public String currentSlot() throws IOException {
-        Properties properties = read();
-        return properties == null ? DEFAULT_SLOT : currentSlotOf(properties);
+        return locked(() -> {
+            Properties properties = read();
+            return properties == null ? DEFAULT_SLOT : currentSlotOf(properties);
+        });
     }
 
     /**
@@ -234,6 +318,13 @@ public final class SessionCache {
      * in it first: this writes a name, and a name is not a session.
      */
     public void makeCurrent(String slot) throws IOException {
+        locked(() -> {
+            makeCurrentHoldingLock(slot);
+            return null;
+        });
+    }
+
+    private void makeCurrentHoldingLock(String slot) throws IOException {
         requireUsableName(slot);
         Properties properties = read();
         if (properties == null)
@@ -244,7 +335,10 @@ public final class SessionCache {
 
     /** Writes the session into the current slot. */
     public void store(Entry entry) throws IOException {
-        store(currentSlot(), entry);
+        locked(() -> {
+            store(currentSlot(), entry);
+            return null;
+        });
     }
 
     /**
@@ -262,6 +356,13 @@ public final class SessionCache {
      * available; the refusal names {@code chmod 600} for keeping it.
      */
     public void store(String slot, Entry entry) throws IOException {
+        locked(() -> {
+            storeHoldingLock(slot, entry);
+            return null;
+        });
+    }
+
+    private void storeHoldingLock(String slot, Entry entry) throws IOException {
         requireUsableName(slot);
         Properties properties = read();
         if (properties == null)
@@ -277,7 +378,7 @@ public final class SessionCache {
 
     /** Deletes the whole cache, every slot in it. Used by a sign-out that means all of them. */
     public void clear() throws IOException {
-        Files.deleteIfExists(file);
+        locked(() -> Files.deleteIfExists(file));
     }
 
     /**
@@ -291,6 +392,13 @@ public final class SessionCache {
      * <p>Deletes the file outright once the last slot has gone, so no empty credential file lingers.
      */
     public void clear(String slot) throws IOException {
+        locked(() -> {
+            clearHoldingLock(slot);
+            return null;
+        });
+    }
+
+    private void clearHoldingLock(String slot) throws IOException {
         Properties properties = read();
         if (properties == null)
             return;
@@ -389,8 +497,23 @@ public final class SessionCache {
                     text.append(slot).append('.').append(field).append('=').append(value).append('\n');
             }
         }
-        Files.write(file, text.toString().getBytes(StandardCharsets.UTF_8),
+        // WRITTEN BESIDE AND MOVED ONTO, not truncated in place. A truncate-then-write is two states and
+        // a window between them: a process that dies in that window leaves a file holding some of the
+        // slots, or none, and what it lost was sessions. The replacement is one step as far as any reader
+        // is concerned — and the temp file is created owner-only BEFORE it holds anything, so the mode is
+        // never a thing that has to catch up with the content.
+        Path pending = file.resolveSibling(
+            file.getFileName() + ".writing." + ProcessHandle.current().pid());
+        Files.deleteIfExists(pending);
+        Files.createFile(pending, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
+        Files.write(pending, text.toString().getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        try {
+            Files.move(pending, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            // Nothing here runs across filesystems, so this is a floor rather than a path anyone takes.
+            Files.move(pending, file, StandardCopyOption.REPLACE_EXISTING);
+        }
         restrictPermissions();
     }
 

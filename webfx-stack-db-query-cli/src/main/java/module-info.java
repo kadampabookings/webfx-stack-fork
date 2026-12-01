@@ -6,6 +6,7 @@
 module webfx.stack.db.query.cli {
 
     // Direct dependencies modules
+    requires webfx.extras.type;
     requires webfx.platform.ast;
     requires webfx.platform.ast.json.plugin;
     requires webfx.platform.async;

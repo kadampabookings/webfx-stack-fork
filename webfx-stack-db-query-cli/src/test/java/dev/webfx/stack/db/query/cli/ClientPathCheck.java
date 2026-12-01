@@ -57,6 +57,7 @@ public class ClientPathCheck {
         @Override public void close() {}
         @Override public boolean isOpen() { return true; }
         @Override public Bus setHook(BusHook hook) { return this; }
+        @Override public dev.webfx.stack.com.bus.Registration addHook(BusHook hook) { return () -> {}; }
     }
 
     public static void main(String[] args) {
@@ -143,13 +144,50 @@ public class ClientPathCheck {
         check("no argument at all is refused",
               ClientPath.refusalFor(null) != null);
 
+        // A DOTTED name, refused more strictly than the server requires. '?selectedEvent.name' is resolved
+        // through a domain reader rather than from a bound value, so a value sent for one does not mean
+        // what it looks like -- and this is the tool that measures read controls, so it holds itself to the
+        // narrower rule. Added when the window began binding ?name parameters at all; before that no
+        // argument from here carried a name of any kind.
+        QueryArgument dottedName = QueryArgument.builder()
+            .setDataSourceId("MDS").setLanguage(DqlRunner.DQL)
+            .setStatement("select count(1) as n from Conversation where event=?selectedEvent.id")
+            .setParameters(1857)
+            .setParameterNames("selectedEvent.id")
+            .build();
+        check("a probe naming a dotted parameter is refused before it is sent",
+              ClientPath.refusalFor(dottedName) != null);
+        check("and the refusal names the parameter, so the operator can find it",
+              ClientPath.refusalFor(dottedName).contains("selectedEvent.id"));
+        check("a plain name is accepted, which is what makes ?name usable at all",
+              ClientPath.refusalFor(QueryArgument.builder()
+                  .setDataSourceId("MDS").setLanguage(DqlRunner.DQL)
+                  .setStatement("select count(1) as n from Conversation where event=?event")
+                  .setParameters(1857)
+                  .setParameterNames("event")
+                  .build()) == null);
+
         section("The runner builds arguments the path accepts");
         DqlRunner runner = new DqlRunner("MDS", 1000);
         QueryArgument built = runner.argumentFor("select count(1) as n from Conversation where event=$1", new Object[] {1857});
         check("the runner always sets the language",
               DqlRunner.DQL.equals(built.getLanguage()));
-        check("the runner never names a parameter",
+        check("the runner names nothing when nothing was named",
               built.getParameterNames() == null);
+        // An empty array would claim a naming that is not there: the server reads "named" from the
+        // presence of this array, not from its contents.
+        check("nor when it is handed an empty array",
+              runner.argumentFor("select 1 from Conversation", new Object[0], new String[0])
+                  .getParameterNames() == null);
+        QueryArgument named = runner.argumentFor(
+            "select count(1) as n from Conversation where event=?event", new Object[] {1857},
+            new String[] {"event"});
+        check("and carries the names when the statement used them",
+              named.getParameterNames() != null && named.getParameterNames().length == 1);
+        check("in the same order as the values, which is the contract QueryArgument states",
+              "event".equals(named.getParameterNames()[0]));
+        check("a named argument the runner built still passes the floor",
+              ClientPath.refusalFor(named) == null);
         check("the runner asks for column metadata, without which every column prints as col0",
               built.isSendMetadata());
         check("the runner declares it has no DQL runtime, so the server compiles expression fields",

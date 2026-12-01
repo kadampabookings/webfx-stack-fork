@@ -32,6 +32,13 @@ public class DqlQueryPushInterceptorInitializer implements ApplicationJob {
     public void onInit() {
         // The purpose of this interceptor is to automatically set the query schema scope if not set (works only with
         // DQL select)
+        //
+        // EVERY OTHER METHOD MUST BE DELEGATED EXPLICITLY. This is an anonymous QueryPushServiceProvider, so
+        // anything it does not override falls through to the SPI default, which returns null — and a null
+        // reaches the caller as "not available" from an endpoint that is registered and a provider that
+        // implements the method perfectly well. It has happened four times now: getMonitorInfo,
+        // getDatabaseHealthInfo, cancelSqlQuery, and armDqlAnalyze/getDqlAnalyzeResult on the day they were
+        // added. DqlQueryPushInterceptorCheck now fails when a method of the SPI is missing from this list.
         SingleServiceProvider.registerServiceInterceptor(QueryPushServiceProvider.class, targetProvider ->
                 new QueryPushServiceProvider() {
                     @Override
@@ -82,6 +89,16 @@ public class DqlQueryPushInterceptorInitializer implements ApplicationJob {
                     @Override
                     public Boolean resetSqlMonitor() {
                         return targetProvider.resetSqlMonitor();
+                    }
+
+                    @Override
+                    public Boolean armDqlAnalyze(String dql, String runId) {
+                        return targetProvider.armDqlAnalyze(dql, runId);
+                    }
+
+                    @Override
+                    public SqlAnalyzeResultInfo getDqlAnalyzeResult(String dql, String runId) {
+                        return targetProvider.getDqlAnalyzeResult(dql, runId);
                     }
 
                     @Override

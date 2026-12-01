@@ -100,6 +100,16 @@ public class SimpleBus implements Bus {
     }
 
     @Override
+    public Registration addHook(BusHook newHook) {
+        if (!(hook instanceof CompositeBusHook)) {
+            CompositeBusHook composite = new CompositeBusHook();
+            composite.add(hook);   // keeps whatever was installed, null included (add ignores it)
+            setHook(composite);
+        }
+        return ((CompositeBusHook) hook).add(newHook);
+    }
+
+    @Override
     public Bus setHook(BusHook hook) {
         this.hook = hook;
         return this;

@@ -47,6 +47,16 @@ public abstract class BusProxy implements Bus {
     }
 
     @Override
+    public Registration addHook(BusHook newHook) {
+        if (!(hook instanceof CompositeBusHook)) {
+            CompositeBusHook composite = new CompositeBusHook();
+            composite.add(hook);
+            setHook(composite);
+        }
+        return ((CompositeBusHook) hook).add(newHook);
+    }
+
+    @Override
     public Bus publish(String address, Object body, DeliveryOptions options) {
         return delegate.publish(address, body, options);
     }
