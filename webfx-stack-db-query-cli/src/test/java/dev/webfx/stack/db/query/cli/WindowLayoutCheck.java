@@ -26,17 +26,17 @@ public final class WindowLayoutCheck {
         check("and no file was created by asking", !Files.exists(layout.file()));
 
         section("What was arranged comes back");
-        layout.save(false, 0.45);
+        layout.save(false, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT);
         check("the directory was created", Files.isDirectory(conf));
         check("folded away", !layout.browserShowing());
         check("and the width it had", layout.browserWidth() == 0.45);
-        layout.save(true, 0.45);
+        layout.save(true, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT);
         check("opening again is remembered too", layout.browserShowing());
 
         section("The width is kept even while it is hidden");
         // Remembering only "it was closed" would reopen at the default third: somebody who had narrowed
         // it to a sliver would get back a third of their screen, which is worse than not remembering.
-        layout.save(false, 0.12);
+        layout.save(false, 0.12, WindowLayout.DEFAULT_EDITOR_HEIGHT);
         check("still 0.12 while folded", layout.browserWidth() == 0.12);
 
         section("A broken file cannot trap anybody");
@@ -53,11 +53,35 @@ public final class WindowLayoutCheck {
         check("and an unreadable one is simply no layout",
               layout.browserShowing() == WindowLayout.DEFAULT_SHOWING);
 
+        section("The editor's share of the height comes back too");
+        check("a window nobody dragged gets the default",
+              new WindowLayout(Files.createTempDirectory("kbs-fresh").resolve("conf")).editorHeight()
+              == WindowLayout.DEFAULT_EDITOR_HEIGHT);
+        layout.save(true, 0.3, 0.55);
+        check("a dragged bar is remembered", layout.editorHeight() == 0.55);
+        check("and it is kept independently of the browser", layout.browserWidth() == 0.3);
+
+        section("Neither half of the window can be lost to a broken file");
+        // Tighter than the browser's clamp on purpose: a folded browser has a button to bring it back,
+        // and a vanished editor or results pane has nothing but an invisible divider.
+        Files.writeString(layout.file(), "editorHeight=0.99\n");
+        check("an editor that would swallow the results is clamped", layout.editorHeight() == 0.85);
+        Files.writeString(layout.file(), "editorHeight=0.0\n");
+        check("an editor dragged to nothing is clamped", layout.editorHeight() == 0.1);
+        Files.writeString(layout.file(), "editorHeight=-2\n");
+        check("and so is a negative one", layout.editorHeight() == 0.1);
+        Files.writeString(layout.file(), "editorHeight=sideways\n");
+        check("nonsense falls back to the default", layout.editorHeight() == WindowLayout.DEFAULT_EDITOR_HEIGHT);
+        Files.writeString(layout.file(), "browserWidth=0.4\n");
+        check("a file with no editor height at all falls back too",
+              layout.editorHeight() == WindowLayout.DEFAULT_EDITOR_HEIGHT);
+
         section("It holds nothing that needs protecting");
-        layout.save(true, 0.3);
+        layout.save(true, 0.3, 0.4);
         String contents = Files.readString(layout.file());
-        check("a boolean and a number, and nothing else",
+        check("a boolean and two numbers, and nothing else",
               contents.contains("browserShowing") && contents.contains("browserWidth")
+              && contents.contains("editorHeight")
               && !contents.contains("select") && !contents.contains("wss://"));
 
         System.out.println();

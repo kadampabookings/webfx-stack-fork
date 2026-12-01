@@ -8,11 +8,12 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * How the window was arranged last time: whether the model browser was showing, and how wide.
+ * How the window was arranged last time: whether the model browser was showing, how wide, and how much
+ * of the height the statement editor had.
  *
  * <h3>Not a secret, and said so</h3>
  *
- * <p>This holds a boolean and a fraction. No statement, no hostname, no session — so unlike the pad of
+ * <p>This holds a boolean and two fractions. No statement, no hostname, no session — so unlike the pad of
  * statements beside it in {@code conf/} it is a plain readable file with no deny rule and no guard
  * pattern. A file in {@code conf/} looks sensitive by association, and the next person to add one should
  * be able to see which kind this is without opening it.
@@ -32,10 +33,17 @@ public final class WindowLayout {
 
     private static final String BROWSER_SHOWING = "browserShowing";
     private static final String BROWSER_WIDTH = "browserWidth";
+    private static final String EDITOR_HEIGHT = "editorHeight";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
     public static final double DEFAULT_WIDTH = 0.3;
+
+    /**
+     * The share of the height the editor starts with — about what it occupied when it was a fixed four
+     * rows in a 700px window, so a window nobody has dragged opens looking as it did before the bar.
+     */
+    public static final double DEFAULT_EDITOR_HEIGHT = 0.27;
 
     private final Path file;
 
@@ -70,11 +78,30 @@ public final class WindowLayout {
         }
     }
 
-    /** Writes both facts. Failing to remember a layout is never worth failing anything else for. */
-    public void save(boolean browserShowing, double browserWidth) {
+    /**
+     * The share of the height the statement editor had, clamped so neither half can be lost.
+     *
+     * <p>The clamp is tighter than the browser's on purpose. A browser folded to a sliver can be
+     * reopened from its own button; an editor dragged to nothing has no such handle, and neither has a
+     * results pane — whichever vanished, the only way back is to find a divider you cannot see.
+     */
+    public double editorHeight() {
+        try {
+            double height = Double.parseDouble(read().getProperty(EDITOR_HEIGHT, ""));
+            if (Double.isNaN(height))
+                return DEFAULT_EDITOR_HEIGHT;
+            return Math.min(0.85, Math.max(0.1, height));
+        } catch (NumberFormatException | NullPointerException e) {
+            return DEFAULT_EDITOR_HEIGHT;
+        }
+    }
+
+    /** Writes every fact. Failing to remember a layout is never worth failing anything else for. */
+    public void save(boolean browserShowing, double browserWidth, double editorHeight) {
         Properties properties = read();
         properties.setProperty(BROWSER_SHOWING, String.valueOf(browserShowing));
         properties.setProperty(BROWSER_WIDTH, String.valueOf(browserWidth));
+        properties.setProperty(EDITOR_HEIGHT, String.valueOf(editorHeight));
         try {
             Files.createDirectories(file.getParent());
             try (OutputStream out = Files.newOutputStream(file)) {
