@@ -41,7 +41,6 @@ import dev.webfx.stack.push.server.PushClientMetadata;
 import dev.webfx.stack.push.server.PushServerService;
 import dev.webfx.stack.push.server.UnresponsivePushClientListener;
 import dev.webfx.stack.session.state.LogoutUserId;
-import dev.webfx.stack.session.state.RestrictedPrincipalRegistry;
 import dev.webfx.stack.session.state.ThreadLocalStateHolder;
 
 import java.util.ArrayList;
@@ -137,18 +136,11 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
 
     @Override
     public QueryPushMonitorInfo getMonitorInfo() {
-        // This snapshot exposes the push query statements, so it's reserved for logged-in callers
-        // (the buscall endpoint turns a null return into a failed future). The React back-office
-        // route is additionally super-admin gated on the client. We intentionally gate on a
-        // logged-in userId rather than the back-office flag: userId is reliably present in a
-        // buscall's thread-local state (same read the auth endpoints rely on), whereas the
-        // back-office flag is not consistently propagated on this path.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId)) {
-            Console.log("[Monitor] getMonitorInfo denied — no logged-in caller (backoffice="
-                + ThreadLocalStateHolder.isBackoffice() + ", userId=" + callerUserId + ")");
-            return null;
-        }
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         List<QueryStreamMonitorInfo> queryStreams = new ArrayList<>();
         for (QueryInfo queryInfo : getQueryInfos()) {
             synchronized (queryInfo) { // same lock as addStreamInfo/removeStreamInfo/pushResultToRelevantClients
@@ -233,13 +225,18 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
      * read both. Neither is a secret exactly — the first is discoverable by sending one message without
      * a token — but publishing it removes the cost of asking and the chance of anyone noticing.
      *
-     * <p><b>Read from the verified audience (2026-10-22)</b>, not the flag the client asserts: a signed-in
-     * front-office session can no longer claim its way in. It is still not an operation check — any
-     * back-office session sees it — which is the boundary the alarm-mode control waits on.
-     * Fails closed: no back-office audience, no section.
+     * <p><b>Its audience check moved to the door (2026-12-01).</b> It read the VERIFIED audience here —
+     * a signed-in front-office session could not claim its way in — and that read stopped being possible
+     * when authorization became an asynchronous question answered before this class is reached: the
+     * caller's state is gone by now, so the check answered "not back-office" for everybody and the
+     * section vanished for the administrators it was written for. It is not weakened by removing it.
+     * {@code MonitorAccess} already requires a back-office session, and more: a platform super
+     * administrator who has presented a second factor. That is strictly narrower than the "any
+     * back-office session" this used to allow, which was the boundary the alarm-mode control was
+     * waiting on anyway.
      */
     private static SessionSecurityMonitorInfo buildSessionSecurityInfo() {
-        return ThreadLocalStateHolder.isEffectivelyBackoffice() ? SessionSecurityMonitorRegistry.snapshot() : null;
+        return SessionSecurityMonitorRegistry.snapshot();
     }
 
     private static BootJobFailureMonitorInfo[] buildBootFailures() {
@@ -437,12 +434,11 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
 
     @Override
     public Future<DatabaseHealthMonitorInfo> getDatabaseHealthInfo() {
-        // Same gate as getMonitorInfo — a read-only DB snapshot reserved for logged-in back-office callers.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId)) {
-            Console.log("[Monitor] getDatabaseHealthInfo denied — no logged-in caller (userId=" + callerUserId + ")");
-            return Future.failedFuture(new IllegalStateException("Database health info is not available"));
-        }
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         Object dataSourceId = DataSourceModelService.getDefaultDataSourceId();
         return QueryService.executeQuery(rawSqlQuery(dataSourceId, DB_HEALTH_SQL))
             .map(ServerQueryPushServiceProviderBase::buildDatabaseHealthInfo);
@@ -602,34 +598,21 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
         return result;
     }
 
-    /**
-     * Whether the caller on this thread is a read-only session (e.g. a support member borrowing
-     * another user's view). The monitor MUTATORS below refuse such callers: cancelling queries,
-     * arming EXPLAIN ANALYZE or resetting counters are state changes that never pass the SQL submit
-     * layer where read-only is otherwise enforced, so each mutator has to refuse for itself. The
-     * read-only snapshots (getMonitorInfo &amp; co) deliberately keep serving them. Only valid in the
-     * synchronous part of a call, which is where all four mutators run in full.
+    /*
+     * isRestrictedCaller lived here, refusing a read-only session (a support member borrowing another
+     * user's view) from the monitor MUTATORS -- cancelling queries, arming EXPLAIN ANALYZE, resetting
+     * counters -- because those are state changes that never pass the SQL submit layer where read-only
+     * is otherwise enforced. Its own javadoc ended "Only valid in the synchronous part of a call, which
+     * is where all four mutators run in full", and that stopped being true the moment authorization
+     * moved to the door: the endpoints now answer an ASYNCHRONOUS question before calling in here, so
+     * nothing in this class still runs on the caller's thread. The check is not dropped -- it moved to
+     * the guard, which runs where the caller's state still exists.
      */
-    private static boolean isRestrictedCaller(String mutatorName) {
-        if (RestrictedPrincipalRegistry.isCurrentUserRestricted()) {
-            Console.log("[Monitor] " + mutatorName + " denied — read-only session");
-            return true;
-        }
-        return false;
-    }
 
     @Override
     public Boolean cancelSqlQuery(long monitorId) {
-        // Same gate as getMonitorInfo: cancelling a running query is an admin action reserved for
-        // logged-in callers (super-admin gated on the client). A null return makes the buscall
-        // endpoint fail rather than silently no-op for an unauthorized caller.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId)) {
-            Console.log("[Monitor] cancelSqlQuery denied — no logged-in caller (userId=" + callerUserId + ")");
-            return null;
-        }
-        if (isRestrictedCaller("cancelSqlQuery"))
-            return null;
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). See getMonitorInfo
+        // for why a caller-state read cannot work at this point.
         boolean dispatched = SqlExecutionMonitor.get().cancel(monitorId);
         Console.log("[Monitor] cancelSqlQuery id=" + monitorId + " → "
             + (dispatched ? "cancel dispatched" : "not found / already finished"));
@@ -638,14 +621,11 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
 
     @Override
     public Boolean armSqlAnalyze(String statement) {
-        // Same gate as getMonitorInfo. Reserved for logged-in callers; a null return fails the call.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId)) {
-            Console.log("[Monitor] armSqlAnalyze denied — no logged-in caller (userId=" + callerUserId + ")");
-            return null;
-        }
-        if (isRestrictedCaller("armSqlAnalyze"))
-            return null;
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         // Only arm statements the server actually runs as reads — never arbitrary client SQL, and
         // never a write (EXPLAIN ANALYZE would execute it).
         if (!SqlExecutionMonitor.get().isKnownReadStatement(statement)) {
@@ -659,35 +639,33 @@ public abstract class ServerQueryPushServiceProviderBase implements QueryPushSer
 
     @Override
     public SqlAnalyzeResultInfo getSqlAnalyzeResult(String statement) {
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId))
-            return null;
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         long now = System.currentTimeMillis();
         return toAnalyzeInfo(SqlAnalyzeRegistry.get().getResult(statement, now), now);
     }
 
     @Override
     public Boolean resetSqlAnalyze(String statement) {
-        // Same gate as getMonitorInfo. A null return fails the buscall for an unauthorized caller.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId))
-            return null;
-        if (isRestrictedCaller("resetSqlAnalyze"))
-            return null;
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         SqlAnalyzeRegistry.get().remove(statement);
         return true;
     }
 
     @Override
     public Boolean resetSqlMonitor() {
-        // Same gate as getMonitorInfo. A null return fails the buscall for an unauthorized caller.
-        Object callerUserId = ThreadLocalStateHolder.getUserId();
-        if (LogoutUserId.isLogoutUserIdOrNull(callerUserId)) {
-            Console.log("[Monitor] resetSqlMonitor denied — no logged-in caller (userId=" + callerUserId + ")");
-            return null;
-        }
-        if (isRestrictedCaller("resetSqlMonitor"))
-            return null;
+        // THE GATE IS AT THE DOOR NOW (MonitorAccess, checked in the buscall endpoint). Not merely
+        // redundant here: a caller-state read CANNOT WORK at this point, because authorization is an
+        // asynchronous lookup and the caller's thread-local state is restored the moment the synchronous
+        // part of the bus call returns. Left in place, it read nothing and refused everybody -- which is
+        // what it did on staging on 2026-12-01, for a platform super administrator.
         SqlExecutionMonitor.get().reset();
         CompressionMetrics.reset();
         SqlAnalyzeRegistry.get().clearAll(); // fresh window drops every pending/captured analyze arm
