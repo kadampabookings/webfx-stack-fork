@@ -22,6 +22,7 @@ import dev.webfx.stack.db.submit.listener.SubmitListenerService;
 import dev.webfx.stack.db.submit.spi.SubmitServiceProvider;
 import dev.webfx.stack.session.state.AuditActorRegistry;
 import dev.webfx.stack.session.state.RestrictedPrincipalRegistry;
+import dev.webfx.stack.session.state.StateAccessor;
 import dev.webfx.stack.session.state.ThreadLocalStateHolder;
 import dev.webfx.stack.session.state.TransactionPreambleRegistry;
 import io.vertx.core.net.ClientSSLOptions;
@@ -265,12 +266,29 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
             DqlAnalyzeRegistry.get().hasArmed() ? describeCaller() : null);
     }
 
-    /** Who is asking, coarsely: enough to tell a guest from a member from nobody, and no more. */
+    /**
+     * Who is asking, coarsely: enough to tell a guest from a member from nobody, and no more.
+     *
+     * <h3>The arm comes from the VERIFIED audience, and says so when there is none</h3>
+     *
+     * <p>The first version read {@code ThreadLocalStateHolder.isBackoffice()}, which is the flag the CLIENT
+     * asserts and which "returns false if not specified". The React back office sends it on every message
+     * and the CLI never does, so a back-office session from the CLI was captured and labelled
+     * "(front-office)" — a plausible wrong answer, presented beside a plan, in a tool whose whole purpose is
+     * that the answer and the identity agree. Seen on staging on 2026-12-01, on the first plan it ever
+     * returned.
+     *
+     * <p>{@code getVerifiedBackoffice} is what the server read out of the token rather than what the caller
+     * claimed. Null means the state carries no verified audience — an anonymous run, or a client that sent
+     * none — and that is said aloud rather than rounded down to front-office.
+     */
     private static String describeCaller() {
-        Object userId = ThreadLocalStateHolder.getUserId();
+        Object state = ThreadLocalStateHolder.getThreadLocalState();
+        Object userId = StateAccessor.getUserId(state);
         String who = userId == null ? "anonymous" : userId.getClass().getSimpleName();
-        Boolean backoffice = ThreadLocalStateHolder.isBackoffice();
-        return who + (Boolean.TRUE.equals(backoffice) ? " (back-office)" : " (front-office)");
+        Boolean backoffice = StateAccessor.getVerifiedBackoffice(state);
+        return who + (backoffice == null ? " (arm not stated)"
+                      : backoffice ? " (back-office)" : " (front-office)");
     }
 
     /**
