@@ -133,4 +133,14 @@ public interface Bus {
      * @param hook The hook
      */
     Bus setHook(BusHook hook);
+
+    /**
+     * Adds a hook WITHOUT displacing one already there, and hands back the way to remove just this one.
+     *
+     * <p>Prefer this to {@link #setHook}, which holds a single hook and replaces silently. That was
+     * workable while nothing outside the bus implementations used it; with two interested parties the
+     * second call removes the first with no sign of it, and a hook that can be lost fails by something
+     * merely not happening.
+     */
+    Registration addHook(BusHook hook);
 }

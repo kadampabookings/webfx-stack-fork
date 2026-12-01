@@ -21,6 +21,8 @@ import dev.webfx.platform.ast.ReadOnlyAstObject;
 import dev.webfx.platform.scheduler.Scheduler;
 import dev.webfx.stack.com.bus.Bus;
 import dev.webfx.stack.com.bus.BusHook;
+import dev.webfx.stack.com.bus.CompositeBusHook;
+import dev.webfx.stack.com.bus.Registration;
 import dev.webfx.stack.com.bus.spi.impl.client.BusHookProxy;
 import dev.webfx.stack.com.websocket.WebSocket;
 
@@ -104,6 +106,23 @@ public final class ReconnectBus extends WebSocketBus {
     public Bus setHook(BusHook hook) {
         this.hook = hook;
         return this;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>On this bus the slot being shared is the USER's: {@code SimpleBus}'s own holds the proxy installed
+     * in the constructor, which re-registers every live address on each reconnection, and that one must
+     * stay exactly where it is.
+     */
+    @Override
+    public Registration addHook(BusHook newHook) {
+        if (!(hook instanceof CompositeBusHook)) {
+            CompositeBusHook composite = new CompositeBusHook();
+            composite.add(hook);
+            setHook(composite);
+        }
+        return ((CompositeBusHook) hook).add(newHook);
     }
 
     private void reconnect() {

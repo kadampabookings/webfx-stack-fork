@@ -57,6 +57,7 @@ public class ClientPathCheck {
         @Override public void close() {}
         @Override public boolean isOpen() { return true; }
         @Override public Bus setHook(BusHook hook) { return this; }
+        @Override public dev.webfx.stack.com.bus.Registration addHook(BusHook hook) { return () -> {}; }
     }
 
     public static void main(String[] args) {
