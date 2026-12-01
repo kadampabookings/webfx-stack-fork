@@ -2,6 +2,7 @@ package dev.webfx.stack.db.querypush.buscall;
 
 import dev.webfx.platform.async.Future;
 import dev.webfx.stack.com.bus.call.spi.AsyncFunctionBusCallEndpoint;
+import dev.webfx.stack.db.querypush.MonitorAccess;
 import dev.webfx.stack.db.querypush.QueryPushService;
 
 /**
@@ -10,19 +11,24 @@ import dev.webfx.stack.db.querypush.QueryPushService;
  * is TRUE when a cancel was dispatched and FALSE when the id is unknown / already finished. The
  * provider returns null when cancellation isn't available — client-side providers, or a caller
  * that isn't a logged-in back-office user — in which case the call fails rather than replying.
+
+ * <p><b>Reserved to administrators</b>, through {@link MonitorAccess} — the door is held here, on the
+ * caller's thread, before the service method runs at all. See that class for what these addresses hand
+ * out and why the old gate ("any logged-in caller") was not one.
  *
  * @author Bruno Salmon
  */
 public final class CancelSqlQueryMethodEndpoint extends AsyncFunctionBusCallEndpoint<Object, Boolean> {
 
     public CancelSqlQueryMethodEndpoint() {
-        super(QueryPushServiceBusAddress.CANCEL_SQL_QUERY_METHOD_ADDRESS, argument -> {
-            if (!(argument instanceof Number))
-                return Future.failedFuture(new IllegalArgumentException("cancelSqlQuery expects a numeric monitor id"));
-            Boolean result = QueryPushService.cancelSqlQuery(((Number) argument).longValue());
-            if (result == null)
-                return Future.failedFuture(new IllegalStateException("Query cancellation is not available"));
-            return Future.succeededFuture(result);
-        });
+        super(QueryPushServiceBusAddress.CANCEL_SQL_QUERY_METHOD_ADDRESS, argument ->
+            MonitorAccess.when("cancelSqlQuery", () -> {
+                if (!(argument instanceof Number))
+                    return Future.failedFuture(new IllegalArgumentException("cancelSqlQuery expects a numeric monitor id"));
+                Boolean result = QueryPushService.cancelSqlQuery(((Number) argument).longValue());
+                if (result == null)
+                    return Future.failedFuture(new IllegalStateException("Query cancellation is not available"));
+                return Future.succeededFuture(result);
+            }));
     }
 }
