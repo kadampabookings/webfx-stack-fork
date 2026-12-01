@@ -8,12 +8,12 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 /**
- * How the window was arranged last time: whether the model browser was showing, how wide, and where each
- * of the two bars inside the window was left.
+ * How the window was arranged last time: which panel was open and how wide, where each of the two bars
+ * inside it was left, and whether it was dark.
  *
  * <h3>Not a secret, and said so</h3>
  *
- * <p>This holds a boolean and three fractions. No statement, no hostname, no session — so unlike the pad of
+ * <p>This holds two booleans, three fractions and a tool's name. No statement, no hostname, no session — so unlike the pad of
  * statements beside it in {@code conf/} it is a plain readable file with no deny rule and no guard
  * pattern. A file in {@code conf/} looks sensitive by association, and the next person to add one should
  * be able to see which kind this is without opening it.
@@ -35,6 +35,8 @@ public final class WindowLayout {
     private static final String BROWSER_WIDTH = "browserWidth";
     private static final String EDITOR_HEIGHT = "editorHeight";
     private static final String CLASSES_HEIGHT = "classesHeight";
+    private static final String DARK_MODE = "darkMode";
+    private static final String PANEL = "panel";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
@@ -51,6 +53,12 @@ public final class WindowLayout {
      * field table shared when they simply grew together.
      */
     public static final double DEFAULT_CLASSES_HEIGHT = 0.5;
+
+    /** Light, because that is what every window of this tool has looked like until now. */
+    public static final boolean DEFAULT_DARK = false;
+
+    /** The panel the left bar opens on, by the tool's own name. */
+    public static final String DEFAULT_PANEL = "domain";
 
     private final Path file;
 
@@ -113,6 +121,36 @@ public final class WindowLayout {
         return fraction(CLASSES_HEIGHT, DEFAULT_CLASSES_HEIGHT);
     }
 
+    /** Whether the window was dark. */
+    public boolean darkMode() {
+        String value = read().getProperty(DARK_MODE);
+        return value == null ? DEFAULT_DARK : Boolean.parseBoolean(value);
+    }
+
+    /** Which tool the panel was showing, or the default when the remembered one means nothing any more. */
+    public String panel() {
+        String value = read().getProperty(PANEL);
+        return value == null || value.isBlank() ? DEFAULT_PANEL : value.trim();
+    }
+
+    /**
+     * Writes the theme on its own.
+     *
+     * <p>A separate writer from {@link #save}, deliberately, and not a contradiction of the note there.
+     * That one exists because the four geometry facts are written at the same two moments and a second
+     * writer would be a second chance to write one and forget the rest. The theme is not one of those
+     * moments: it changes when somebody ticks a box, long before the window closes, and folding it into
+     * the geometry writer would mean reading three dividers to record a checkbox.
+     */
+    public void saveDarkMode(boolean dark) {
+        put(DARK_MODE, String.valueOf(dark));
+    }
+
+    /** Writes which tool the panel is showing, for the same reason and at its own moment. */
+    public void savePanel(String panel) {
+        put(PANEL, panel == null || panel.isBlank() ? DEFAULT_PANEL : panel.trim());
+    }
+
     /**
      * Writes every fact. Failing to remember a layout is never worth failing anything else for.
      *
@@ -128,6 +166,10 @@ public final class WindowLayout {
         properties.setProperty(BROWSER_WIDTH, String.valueOf(browserWidth));
         properties.setProperty(EDITOR_HEIGHT, String.valueOf(editorHeight));
         properties.setProperty(CLASSES_HEIGHT, String.valueOf(classesHeight));
+        write(properties);
+    }
+
+    private void write(Properties properties) {
         try {
             Files.createDirectories(file.getParent());
             try (OutputStream out = Files.newOutputStream(file)) {
@@ -136,6 +178,13 @@ public final class WindowLayout {
         } catch (IOException | RuntimeException e) {
             // A remembered layout is a convenience; losing one is not worth a failure anywhere else.
         }
+    }
+
+    /** One key, read-modify-write, failing quietly for the reason {@link #save} gives. */
+    private void put(String key, String value) {
+        Properties properties = read();
+        properties.setProperty(key, value);
+        write(properties);
     }
 
     private Properties read() {

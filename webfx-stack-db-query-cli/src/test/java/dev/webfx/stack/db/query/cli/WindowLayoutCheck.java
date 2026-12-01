@@ -97,6 +97,37 @@ public final class WindowLayoutCheck {
         check("the class list height is its own", layout.classesHeight() == 0.43);
         check("and the flag is not one of the numbers", !layout.browserShowing());
 
+        section("The theme and the open panel, which are written at their own moments");
+        WindowLayout fresh = new WindowLayout(Files.createTempDirectory("kbs-theme").resolve("conf"));
+        check("a window nobody has themed is light", !fresh.darkMode());
+        check("and opens on the default panel", fresh.panel().equals(WindowLayout.DEFAULT_PANEL));
+
+        // THE POINT OF THESE CASES. saveDarkMode and savePanel are separate writers from save(), so the
+        // way they could go wrong is by writing their one key over a file and losing the other five.
+        layout.save(true, 0.21, 0.32, 0.43);
+        layout.saveDarkMode(true);
+        check("the theme is remembered", layout.darkMode());
+        check("and the geometry survived a theme write",
+              layout.browserWidth() == 0.21 && layout.editorHeight() == 0.32
+              && layout.classesHeight() == 0.43 && layout.browserShowing());
+        layout.savePanel("settings");
+        check("the panel is remembered", layout.panel().equals("settings"));
+        check("and the geometry survived that too",
+              layout.browserWidth() == 0.21 && layout.editorHeight() == 0.32
+              && layout.classesHeight() == 0.43);
+        check("as did the theme", layout.darkMode());
+        layout.save(false, 0.5, 0.5, 0.5);
+        check("while a geometry write leaves the theme alone", layout.darkMode());
+        check("and the open panel alone", layout.panel().equals("settings"));
+
+        section("A panel name that means nothing falls back rather than opening nothing");
+        Files.writeString(layout.file(), "panel=\n");
+        check("blank falls back", layout.panel().equals(WindowLayout.DEFAULT_PANEL));
+        Files.writeString(layout.file(), "panel=   domain   \n");
+        check("and is trimmed", layout.panel().equals("domain"));
+        Files.writeString(layout.file(), "darkMode=yes please\n");
+        check("a darkMode that is not a boolean reads as light", !layout.darkMode());
+
         section("It holds nothing that needs protecting");
         layout.save(true, 0.3, 0.4, 0.6);
         String contents = Files.readString(layout.file());
