@@ -54,7 +54,7 @@ import java.util.Set;
 public final class DqlColouring {
 
     /** The colours. Everything else is left plain, which is the absence of a span, not a kind. */
-    public enum Kind { KEYWORD, CLASS, FIELD, PARAMETER }
+    public enum Kind { KEYWORD, CLASS, FIELD, PARAMETER, COMMENT }
 
     /** A half-open range of the line, {@code [start, end)}, and what it is. */
     public record Span(int start, int end, Kind kind) {
@@ -98,9 +98,9 @@ public final class DqlColouring {
      * The spans to colour in ONE line, in ascending order and never overlapping.
      *
      * <p>Per line, not per statement, because that is the unit a {@code SyntaxDecorator} asks for and
-     * because DQL tokens do not span lines — a string literal may not contain a line terminator. (A
-     * {@code /* *}{@code / } comment may, and its later lines are coloured as if they were code. Accepted:
-     * the statements this editor holds are a few lines long.)
+     * because DQL tokens do not span lines — a string literal may not contain a line terminator. A
+     * {@code /* *}{@code / } comment MAY, which is what the three-argument overload is for: the caller
+     * says whether the line begins inside one.
      *
      * <p><b>Never throws.</b> The lexer raises {@link Error} — not an exception — on an unknown character,
      * which {@code ~} and {@code #} are, and a half-typed line is full of them. Whatever was lexed before
@@ -110,11 +110,29 @@ public final class DqlColouring {
      * which a {@link StringReader} cannot raise but the signature still declares.
      */
     public static List<Span> spans(String line, Vocabulary vocabulary) {
+        return spans(line, vocabulary, false);
+    }
+
+    /**
+     * The same, for a line that may BEGIN inside a block comment left open above it.
+     *
+     * <p>The caveat the class comment used to carry — "a {@code /* *}{@code /} comment may span lines,
+     * and its later lines are coloured as if they were code" — was this parameter missing. A decorator
+     * works a paragraph at a time, and the middle lines of a block comment carry no mark of their own,
+     * so scanned alone they are indistinguishable from code. The caller decides what came before; here
+     * it only has to be told.
+     */
+    public static List<Span> spans(String line, Vocabulary vocabulary, boolean startsInsideBlockComment) {
         List<Span> spans = new ArrayList<>();
         if (line == null || line.isEmpty())
             return spans;
         Vocabulary words = vocabulary == null ? Vocabulary.EMPTY : vocabulary;
-        List<Token> tokens = lex(line);
+        // BLANKED BEFORE LEXING, which is what lets everything below stay as it was. A comment's
+        // characters become spaces of the same width, so every token that follows keeps the column it
+        // had, and the lexer never sees the comment at all -- it would have ignored it anyway, but a
+        // half-typed one is full of characters it raises an Error on.
+        List<DqlComments.Range> comments = DqlComments.rangesIn(line, startsInsideBlockComment);
+        List<Token> tokens = lex(comments.isEmpty() ? line : blankRanges(line, comments));
         for (int i = 0; i < tokens.size(); i++) {
             Token token = tokens.get(i);
             Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
@@ -128,7 +146,22 @@ public final class DqlColouring {
             if (kind != null)
                 spans.add(new Span(token.start(), token.end(), kind));
         }
+        // Added after the tokens and sorted back into place. They cannot overlap one — the lexer was
+        // handed a line with the comments blanked out — so one pass of sorting is enough to keep the
+        // ascending, non-overlapping order the decorator stitches its segments from.
+        for (DqlComments.Range range : comments)
+            spans.add(new Span(range.start(), range.end(), Kind.COMMENT));
+        spans.sort(java.util.Comparator.comparingInt(Span::start));
         return spans;
+    }
+
+    /** The line with the given ranges spaced out, so the lexer sees code in its original columns. */
+    private static String blankRanges(String line, List<DqlComments.Range> ranges) {
+        char[] characters = line.toCharArray();
+        for (DqlComments.Range range : ranges)
+            for (int i = range.start(); i < range.end() && i < characters.length; i++)
+                characters[i] = ' ';
+        return new String(characters);
     }
 
     /** One token, with where it sits in the line. */

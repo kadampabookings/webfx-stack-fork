@@ -73,7 +73,10 @@ public final class StatementBlocks {
         String trimmed = body.strip();
         while (trimmed.endsWith(";"))
             trimmed = trimmed.substring(0, trimmed.length() - 1).strip();
-        if (!trimmed.isEmpty())
+        // A block of nothing but comments is NOT a statement. The lexer answers one with no tokens at
+        // all, so sending it earns a parse error about line 1 naming nothing the operator typed -- and
+        // in a selection of several it would take a tab of its own to say so.
+        if (!trimmed.isEmpty() && !DqlComments.isOnlyComments(trimmed))
             blocks.add(new Block(from, to, trimmed));
     }
 

@@ -55,6 +55,7 @@ public class DqlColouringCheck {
                 case CLASS -> 'C';
                 case FIELD -> 'F';
                 case PARAMETER -> 'P';
+                case COMMENT -> '#';
             };
             for (int i = span.start(); i < span.end(); i++)
                 out[i] = c;
@@ -196,6 +197,23 @@ public class DqlColouringCheck {
             previousEnd = s.end();
         }
         check("ascending, non-overlapping, non-empty (" + spans.size() + " spans)", ordered && !spans.isEmpty());
+
+        section("comments, which the lexer never sees:");
+        // spans() blanks them before lexing, so what these pin is that the blanking kept every column --
+        // a comment that shifted the code beside it would mis-colour the rest of the line.
+        colours("a trailing comment leaves the code before it alone",
+                "select name // a note",
+                "KKKKKK FFFF #########");
+        colours("a whole line of it is nothing else",
+                "// select name from Organization",
+                "################################");
+        colours("one between two words leaves both",
+                "select /* why */ name",
+                "KKKKKK ######### FFFF");
+        // The one that would be wrong if the scanner read characters instead of tracking state.
+        colours("and a comment mark inside a string is still string",
+                "select 'a//b' from Organization",
+                "KKKKKK ...... KKKK CCCCCCCCCCCC");
 
         System.exit(report("DqlColouringCheck"));
     }
