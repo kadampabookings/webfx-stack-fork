@@ -69,6 +69,25 @@ import java.util.TreeSet;
  *       file, exactly as they name the datasource and secret-variables files.</li>
  * </ul>
  *
+ * <h3>What outlives a token, and what that costs</h3>
+ *
+ * <p>An expired slot is not deleted: the token goes and the <b>name, username, arm and server stay</b>, as
+ * an {@link Identity}, so a window can go on offering it as somebody to sign in as. The operator signs in
+ * as the same four or five people all day, and re-typing a username and picking an arm each time is the
+ * friction that stops the probes being run — the same reasoning that justified caching anything here.
+ *
+ * <p><b>Nothing kept this way is a credential.</b> A username opens nothing; the token is the only thing
+ * that authorises, and the thirty-minute bound on it is exactly what it was. So the prize behind this file
+ * does not grow with a remembered slot the way it grows with a cached token.
+ *
+ * <p>What it does add is <b>personal data at rest with a longer life than the secret</b> — colleagues'
+ * usernames, which are usually their work email addresses. Three things bound that, and they are the
+ * reason this was acceptable rather than merely convenient: it is the same mode-600, gitignored, denied
+ * file the tokens are in, so nothing new is exposed and no new path has to be covered;
+ * {@link #REMEMBERED_MILLIS} forgets it after thirty days without anybody deciding to; and
+ * {@link #clear(String)} — which is what {@code signout} and the window's Forget both call — removes it
+ * at once.
+ *
  * @author Claude Code
  */
 public final class SessionCache {
@@ -88,6 +107,27 @@ public final class SessionCache {
      */
     public static final long TTL_MILLIS = 30 * 60 * 1000L;
 
+    /**
+     * How long a slot's NAME AND USERNAME outlive the token that has gone from it.
+     *
+     * <p>A slot whose token has expired keeps everything about itself except the secret, so the picker can
+     * go on offering it as somebody to be rather than forgetting an identity the operator signs in as
+     * several times a day. See {@link Identity}: what is kept is not a credential, and the thirty-minute
+     * bound above is untouched by it.
+     *
+     * <p>It is still personal data — a colleague's username on a colleague's machine — so it is bounded
+     * rather than kept for ever. Thirty days is long enough that a fortnight away does not lose the list,
+     * and short enough that a tool somebody stopped using stops holding their name. Nothing turns on the
+     * exact figure; what matters is that it is finite, and that {@link #clear(String)} is the way to make
+     * it immediate.
+     */
+    public static final long REMEMBERED_MILLIS = 30L * 24 * 60 * 60 * 1000L;
+
+    /** When this slot's token stopped being usable: its own clock, not the moment anybody looked. */
+    private static long tokenExpiryOf(Entry entry) {
+        return entry.storedAtMillis() + TTL_MILLIS;
+    }
+
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
 
     private static final String TOKEN_KEY = "token";
@@ -95,8 +135,29 @@ public final class SessionCache {
     private static final String AUDIENCE_KEY = "audience";
     private static final String SERVER_KEY = "server";
     private static final String STORED_AT_KEY = "storedAt";
+
+    /**
+     * When the token was dropped — and the one thing that tells a REMEMBERED slot from a broken one.
+     *
+     * <p>Both have fields and no token. Without a marker the two are indistinguishable, and the reader
+     * that deletes a half-written slot would delete every remembered one on its first pass. It doubles as
+     * the clock for {@link #REMEMBERED_MILLIS}, which is why it is a timestamp and not a flag.
+     */
+    private static final String EXPIRED_AT_KEY = "expiredAt";
+
     private static final String[] ENTRY_KEYS =
         {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY};
+
+    /**
+     * Every field a slot may carry, which is what {@link #write} emits and {@link #clear(String)} removes.
+     *
+     * <p>Separate from {@link #ENTRY_KEYS}, which is the subset a live {@link Entry} is made of. Keeping
+     * one list for both was the first thing tried and it fails twice over: {@code write} would drop
+     * {@code expiredAt} on the next save, un-remembering every slot, and {@code clear} would leave it
+     * behind, so a forgotten slot would come back as a nameless ghost in the picker.
+     */
+    private static final String[] SLOT_KEYS =
+        {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY, EXPIRED_AT_KEY};
 
     /** Names which slot the one-shot commands present. A slot's own keys are {@code <slot>.token} and so on. */
     private static final String CURRENT_KEY = "current";
@@ -114,8 +175,62 @@ public final class SessionCache {
         }
     }
 
-    /** A slot and what is in it, for listing. The entry carries a token, so this is as sensitive as one. */
-    public record Slot(String name, boolean current, Entry entry) {
+    /**
+     * Who a slot is, with no credential in it — what survives the token's expiry.
+     *
+     * <p>Everything here is already visible in the picker, and none of it authorises anything: a username
+     * without a token opens nothing. That is the whole reason this can outlive {@link #TTL_MILLIS} while
+     * the token cannot, and why this record, unlike {@link Entry}, has no redacting {@code toString}.
+     *
+     * @param signedInAtMillis when the session this is left over from was minted — for saying how long ago
+     */
+    public record Identity(String username, Audience audience, String server, long signedInAtMillis) {
+        static Identity of(Entry entry) {
+            return new Identity(entry.username(), entry.audience(), entry.server(), entry.storedAtMillis());
+        }
+    }
+
+    /**
+     * A slot and what is in it, for listing.
+     *
+     * <p>{@code entry} carries a token, so a slot holding one is as sensitive as a token. It is <b>null
+     * exactly when the slot is remembered rather than live</b> — the token has expired and been dropped,
+     * and only {@code identity} is left. {@code identity} is never null, so a caller that wants to say who
+     * a slot is never has to ask which of the two it is holding.
+     */
+    public record Slot(String name, boolean current, Entry entry, Identity identity) {
+
+        static Slot live(String name, boolean current, Entry entry) {
+            return new Slot(name, current, entry, Identity.of(entry));
+        }
+
+        static Slot remembered(String name, boolean current, Identity identity) {
+            return new Slot(name, current, null, identity);
+        }
+
+        /** Whether there is still a token to present. */
+        public boolean live() {
+            return entry != null;
+        }
+
+        /**
+         * One line naming this slot, for a picker or a listing.
+         *
+         * <p>HERE rather than in the window that draws it, and that is the only reason this method exists
+         * on a data type: the window has no test root, so a string built in a cell factory is a string
+         * nothing can check — and the two words that matter most in it are the ones that say whether
+         * picking this row will answer a query or ask for a password.
+         *
+         * <p>"(expired)" is written out rather than left to the grey icon beside it. A picker that
+         * distinguishes a usable identity from an unusable one by hue alone excludes exactly the people
+         * most likely to choose the wrong one, and the cost of saying it is nine characters.
+         */
+        public String describe() {
+            return name + " · " + (identity == null ? "?" : identity.username())
+                   + (live() ? "" : "  (expired)")
+                   + (current ? "  (terminal's)" : "");
+        }
+
         @Override
         public String toString() {
             return "SessionCache.Slot[name=" + name + ", current=" + current + ", entry=" + entry + "]";
@@ -227,7 +342,7 @@ public final class SessionCache {
             return "'" + name + "' is too long for a slot name (32 characters at most)";
         if (CURRENT_KEY.equals(name))
             return "'" + name + "' is reserved: it is the key naming which slot is current";
-        for (String field : ENTRY_KEYS)
+        for (String field : SLOT_KEYS)
             if (field.equals(name))
                 return "'" + name + "' is reserved: it is one of a slot's own field names";
         return null;
@@ -256,11 +371,16 @@ public final class SessionCache {
             return null;
         Entry entry = entryOf(properties, slot);
         if (entry == null) {
-            // Keys but no usable token: a half-written or corrupted slot. Removed rather than left to be
-            // re-read and re-refused for ever -- which is what a single-session file did before slots, and
-            // the reason is unchanged. A slot that was never written has no keys and is left alone, so
-            // asking about a name nobody used does not rewrite the file.
-            if (hasAnyField(properties, slot))
+            // Keys but no usable token: EITHER a slot deliberately kept after its token expired, which is
+            // left exactly as it is, OR a half-written or corrupted one. The marker is what tells them
+            // apart; without it this line would delete every remembered slot on the first read after it
+            // was remembered, which is to say immediately and invisibly.
+            //
+            // A broken slot is removed rather than left to be re-read and re-refused for ever -- what a
+            // single-session file did before slots, and the reason is unchanged. A slot that was never
+            // written has no keys and is left alone, so asking about a name nobody used does not rewrite
+            // the file.
+            if (!isRemembered(properties, slot) && hasAnyField(properties, slot))
                 clear(slot);
             return null;
         }
@@ -268,41 +388,121 @@ public final class SessionCache {
             // ONE SLOT, not the file. An operator with four identities loses the one that timed out, which is
             // the only one that stopped working; taking the rest with it would make a long session unusable
             // the first time any of them went quiet for half an hour.
-            clear(slot);
+            //
+            // And the TOKEN, not the slot: what expires is the credential, and the picker goes on offering
+            // the identity so that signing in again is a click rather than a form. Nothing below this line
+            // can present it -- the entry is gone from the file along with the secret, so the only thing
+            // load() can ever return is a live session.
+            //
+            // Unless it is ALSO past its remembrance, in which case there is nothing worth keeping and the
+            // slot goes whole. Same rule as the list walk, so asking about one slot and listing them all
+            // cannot disagree about whether a name is still held.
+            if (nowMillis - tokenExpiryOf(entry) >= REMEMBERED_MILLIS)
+                clear(slot);
+            else
+                expireHoldingLock(slot);
             return null;
         }
         return entry;
     }
 
     /**
-     * Every slot holding a live session, the current one marked, expired ones removed on the way past.
+     * Every slot holding a LIVE session, the current one marked.
+     *
+     * <p>The contract the one-shot commands are written against: every slot returned has a token, so
+     * {@code slot.entry()} is never null here. A slot whose token has expired is not in this list — it is
+     * in {@link #allSlots}, with the token gone and its identity kept.
      *
      * <p>Ordered by name rather than by age, because this is read as a list of who you can be and a list that
      * reorders itself between two readings is one nobody trusts.
      */
     public List<Slot> slots(long nowMillis) throws IOException {
-        return locked(() -> slotsHoldingLock(nowMillis));
+        return locked(() -> allSlotsHoldingLock(nowMillis).stream().filter(Slot::live).toList());
     }
 
-    private List<Slot> slotsHoldingLock(long nowMillis) throws IOException {
+    /**
+     * Every slot, live or merely remembered, the current one marked.
+     *
+     * <p>For a front end that stays open — a window, where the same handful of identities are signed in
+     * and out of all day. A remembered slot is somebody to sign in AS, not somebody you are: it carries no
+     * token, so nothing can be asked with it, and the only thing it saves is typing.
+     *
+     * <p>Two kinds of pruning happen here, on the way past and in that order: a token past
+     * {@link #TTL_MILLIS} is dropped and its slot kept, and a slot remembered past
+     * {@link #REMEMBERED_MILLIS} is forgotten outright, along with a slot too damaged to say who it is.
+     */
+    public List<Slot> allSlots(long nowMillis) throws IOException {
+        return locked(() -> allSlotsHoldingLock(nowMillis));
+    }
+
+    private List<Slot> allSlotsHoldingLock(long nowMillis) throws IOException {
         Properties properties = read();
         if (properties == null)
             return List.of();
         String current = currentSlotOf(properties);
         List<Slot> slots = new ArrayList<>();
-        List<String> expired = new ArrayList<>();
+        // Collected and applied afterwards rather than written inside the walk: every one of these writes
+        // the whole file, and rewriting it under the iteration would be reading one state while building
+        // another. The lock is held throughout, so nothing can get in between.
+        List<String> expiring = new ArrayList<>();
+        List<String> forgetting = new ArrayList<>();
         for (String name : slotNames(properties)) {
+            boolean isCurrent = name.equals(current);
             Entry entry = entryOf(properties, name);
-            if (entry == null)
+            if (entry != null) {
+                if (nowMillis - entry.storedAtMillis() < TTL_MILLIS) {
+                    slots.add(Slot.live(name, isCurrent, entry));
+                } else if (nowMillis - tokenExpiryOf(entry) >= REMEMBERED_MILLIS) {
+                    // Expired AND already past its remembrance -- a cache nobody has opened for months.
+                    // Without this it would be "remembered" for the first time here and kept a further
+                    // thirty days, so the quietest cache would be the one that held a name longest.
+                    forgetting.add(name);
+                } else {
+                    expiring.add(name);
+                    slots.add(Slot.remembered(name, isCurrent, Identity.of(entry)));
+                }
                 continue;
-            if (nowMillis - entry.storedAtMillis() >= TTL_MILLIS)
-                expired.add(name);
+            }
+            Identity identity = rememberedOf(properties, name);
+            long expiredAt = parseLong(properties.getProperty(name + "." + EXPIRED_AT_KEY));
+            // Nothing usable to offer, or kept long enough. A slot with a marker but no username cannot be
+            // offered as anybody, so it is swept here rather than drawn as a nameless row.
+            if (identity == null || nowMillis - expiredAt >= REMEMBERED_MILLIS)
+                forgetting.add(name);
             else
-                slots.add(new Slot(name, name.equals(current), entry));
+                slots.add(Slot.remembered(name, isCurrent, identity));
         }
-        for (String name : expired)
-            clear(name);
+        for (String name : expiring)
+            expireHoldingLock(name);
+        for (String name : forgetting)
+            clearHoldingLock(name);
         return slots;
+    }
+
+    /**
+     * Drops one slot's token and keeps everything else, so the picker can still offer it.
+     *
+     * <p>The secret is removed from the file, not blanked: a key with an empty value is still a key, and
+     * the next reader would have to decide what an empty token means. {@link #entryOf} then cannot build
+     * an {@link Entry} for this slot however it is asked, which is what makes "{@code load} never returns
+     * an expired session" a property of the data rather than of the three call sites that check.
+     *
+     * <p><b>The marker records when the TOKEN DIED, not when this ran.</b> Nothing sweeps this file on a
+     * timer — it is swept when somebody opens the tool — so stamping the moment of observation would mean
+     * a cache left alone for three months started its thirty days on the day it was next opened, and the
+     * least-used cache held a colleague's name the longest. Taken from {@code storedAt}, which a
+     * remembered slot keeps, so {@link #REMEMBERED_MILLIS} measures what its name says.
+     */
+    private void expireHoldingLock(String slot) throws IOException {
+        Properties properties = read();
+        if (properties == null)
+            return;
+        Entry entry = entryOf(properties, slot);
+        if (entry == null)
+            return;   // somebody got here first; the token is already gone and the marker already set
+        properties.remove(slot + "." + TOKEN_KEY);
+        properties.setProperty(slot + "." + EXPIRED_AT_KEY, String.valueOf(tokenExpiryOf(entry)));
+        write(properties);
     }
 
     /** Which slot the one-shot commands present. Named even when its session has gone — see {@link #clear(String)}. */
@@ -372,6 +572,10 @@ public final class SessionCache {
         put(properties, slot, AUDIENCE_KEY, entry.audience() == null ? null : entry.audience().optionValue());
         put(properties, slot, SERVER_KEY, entry.server());
         put(properties, slot, STORED_AT_KEY, String.valueOf(entry.storedAtMillis()));
+        // A slot that was remembered is live again, so the marker goes. Left behind it would say a token
+        // had been dropped from a slot that is holding one, which is the kind of contradiction a later
+        // reader resolves by guessing.
+        properties.remove(slot + "." + EXPIRED_AT_KEY);
         properties.setProperty(CURRENT_KEY, slot);
         write(properties);
     }
@@ -389,6 +593,11 @@ public final class SessionCache {
      * introduce: an identity that changes without being asked for produces a plausible number from the wrong
      * caller. The refusal is the place to list what IS available.
      *
+     * <p><b>Forgets the identity too, not only the token.</b> That is what makes this the way to remove a
+     * remembered slot, and it is also why {@code signout} needs no change to mean what it always meant: an
+     * expiry is the clock running out and keeps the name, while signing out is somebody saying they are
+     * done with it, and leaving a row behind after that would be the surprise.
+     *
      * <p>Deletes the file outright once the last slot has gone, so no empty credential file lingers.
      */
     public void clear(String slot) throws IOException {
@@ -402,7 +611,7 @@ public final class SessionCache {
         Properties properties = read();
         if (properties == null)
             return;
-        for (String field : ENTRY_KEYS)
+        for (String field : SLOT_KEYS)
             properties.remove(slot + "." + field);
         if (slotNames(properties).isEmpty()) {
             clear();
@@ -484,14 +693,17 @@ public final class SessionCache {
         StringBuilder text = new StringBuilder();
         text.append("# Written by the read-scope CLI. LIVE SESSION TOKENS: treat as credentials.\n");
         text.append("# One '<slot>.' group per identity; 'current' names the one commands present.\n");
-        text.append("# Each expires ").append(TTL_MILLIS / 60000)
+        text.append("# Each token expires ").append(TTL_MILLIS / 60000)
             .append(" minutes after its storedAt; delete them with the tool's 'signout'.\n");
+        text.append("# A group with 'expiredAt' and no token is a REMEMBERED SIGN-IN: a name to offer,\n");
+        text.append("# no credential. Forgotten ").append(REMEMBERED_MILLIS / 86400000)
+            .append(" days after that, or at once by signing it out.\n");
         String current = properties.getProperty(CURRENT_KEY);
         if (current != null)
             text.append(CURRENT_KEY).append('=').append(current).append('\n');
         for (String slot : slotNames(properties)) {
             text.append('\n');
-            for (String field : ENTRY_KEYS) {
+            for (String field : SLOT_KEYS) {
                 String value = properties.getProperty(slot + "." + field);
                 if (value != null)
                     text.append(slot).append('.').append(field).append('=').append(value).append('\n');
@@ -517,14 +729,21 @@ public final class SessionCache {
         restrictPermissions();
     }
 
-    /** Every slot that has a token, in name order. A group with no token is not a slot. */
+    /**
+     * Every slot, in name order: one holding a token, or one marked as remembered.
+     *
+     * <p>Those two keys and no others. Keying on "has any field" instead would promote a half-written
+     * group to a slot, and the reader that deletes a broken slot would never see it to delete it.
+     */
     private static List<String> slotNames(Properties properties) {
         Set<String> names = new TreeSet<>();
         for (String key : properties.stringPropertyNames()) {
             int dot = key.lastIndexOf('.');
-            if (dot <= 0 || !TOKEN_KEY.equals(key.substring(dot + 1)))
+            if (dot <= 0)
                 continue;
-            names.add(key.substring(0, dot));
+            String field = key.substring(dot + 1);
+            if (TOKEN_KEY.equals(field) || EXPIRED_AT_KEY.equals(field))
+                names.add(key.substring(0, dot));
         }
         return new ArrayList<>(names);
     }
@@ -544,6 +763,30 @@ public final class SessionCache {
                          Audience.ofOptionValue(properties.getProperty(slot + "." + AUDIENCE_KEY)),
                          properties.getProperty(slot + "." + SERVER_KEY),
                          storedAt);
+    }
+
+    /**
+     * The identity left in a slot whose token has gone, or null when there is nothing worth offering.
+     *
+     * <p>Needs the marker AND a username: the marker alone says the token was dropped on purpose, and the
+     * username is the only part a picker can show. One without the other is a slot nobody can use, which
+     * is a slot to sweep rather than to draw.
+     */
+    private static Identity rememberedOf(Properties properties, String slot) {
+        if (parseLong(properties.getProperty(slot + "." + EXPIRED_AT_KEY)) <= 0)
+            return null;
+        String username = properties.getProperty(slot + "." + USERNAME_KEY);
+        if (username == null || username.isBlank())
+            return null;
+        return new Identity(username,
+                            Audience.ofOptionValue(properties.getProperty(slot + "." + AUDIENCE_KEY)),
+                            properties.getProperty(slot + "." + SERVER_KEY),
+                            parseLong(properties.getProperty(slot + "." + STORED_AT_KEY)));
+    }
+
+    /** Whether this slot's token was dropped on purpose, as against never having been written. */
+    private static boolean isRemembered(Properties properties, String slot) {
+        return parseLong(properties.getProperty(slot + "." + EXPIRED_AT_KEY)) > 0;
     }
 
     private static boolean hasAnyField(Properties properties, String slot) {

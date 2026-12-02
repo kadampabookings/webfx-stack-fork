@@ -91,7 +91,7 @@ public class SessionCacheCheck {
         check("and storing into it throws as well, rather than adopting what is in it", writeRefused);
         check("no slot was written", !Files.readString(cache.file()).contains("org-1"));
 
-        section("A session past the server's access window is deleted, not presented");
+        section("A session past the server's access window is dropped, not presented");
         setMode(cache.file(), "rw-------"); // the operator's chmod, which the refusal above named
         cache.store(entry);
         check("the mode the operator restored is kept", "rw-------".equals(modeOf(cache.file())));
@@ -100,9 +100,16 @@ public class SessionCacheCheck {
         cache.store(entry);
         check("at exactly the TTL it is gone",
               cache.load(NOW + SessionCache.TTL_MILLIS) == null);
-        check("and the stale file has been deleted rather than left on disk", !Files.exists(cache.file()));
+        // The TOKEN is what the access window bounds, and the token is what goes. The file stays, holding
+        // a name and no credential -- see "An expired slot keeps WHO it was" below for the full pair. What
+        // must not survive is the secret, so that is what is read back off the disk here.
+        check("and the token is gone from the file", noTokenOnDisk(cache.file(), "default"));
+        check("while the name it was signed in under is still offered",
+              cache.allSlots(NOW + SessionCache.TTL_MILLIS).stream()
+                   .anyMatch(slot -> "operator".equals(slot.identity().username())));
         check("the TTL is the server's 30-minute access window, not a number of its own",
               SessionCache.TTL_MILLIS == 30 * 60 * 1000L);
+        cache.clear();
 
         section("A malformed cache is cleared rather than half-trusted");
         Files.writeString(cache.file(), "token=\nstoredAt=notanumber\n");
@@ -161,12 +168,91 @@ public class SessionCacheCheck {
         cache.store("stale", new SessionCache.Entry("stale-token", "old", Audience.BACK_OFFICE,
                                                     "wss://example:443", NOW - SessionCache.TTL_MILLIS));
         check("the expired slot reads as nothing", cache.load(NOW, "stale") == null);
-        check("and is DELETED rather than left on disk",
+        check("and is not among the LIVE slots",
               cache.slots(NOW).stream().noneMatch(slot -> slot.name().equals("stale")));
         check("while the live ones are untouched", cache.load(NOW, "org-1") != null
                                                    && cache.load(NOW, "booker") != null);
         check("one second before its TTL it is still live",
               cache.load(NOW + SessionCache.TTL_MILLIS - 1, "org-1") != null);
+
+        section("An expired slot keeps WHO it was and loses only the secret");
+        // The property the picker's grey rows rest on, and the one that could go wrong quietly: a slot
+        // kept for its name must be impossible to present. Both halves are checked, because keeping the
+        // identity and keeping the token are one line apart.
+        SessionCache.Slot stale = cache.allSlots(NOW).stream()
+            .filter(slot -> slot.name().equals("stale")).findFirst().orElse(null);
+        check("the whole list still offers it", stale != null);
+        check("with no session in it", stale != null && !stale.live() && stale.entry() == null);
+        check("but with the username it had", stale != null && "old".equals(stale.identity().username()));
+        check("and its arm", stale != null && stale.identity().audience() == Audience.BACK_OFFICE);
+        check("and the server it was minted on",
+              stale != null && "wss://example:443".equals(stale.identity().server()));
+        check("the token is GONE from the file, not merely unreported",
+              noTokenOnDisk(cache.file(), "stale"));
+        // The pin asked for by name: whatever the file holds, a load answers with a usable session or with
+        // nothing. A tokenless Entry reaching CallerSession.restore is the failure this forecloses.
+        check("and load() still answers nothing for it", cache.load(NOW, "stale") == null);
+        check("a second look does not re-expire or lose it",
+              cache.allSlots(NOW).stream().anyMatch(slot -> slot.name().equals("stale")));
+        check("the live ones are still live in the whole list",
+              cache.allSlots(NOW).stream().filter(SessionCache.Slot::live).count() == 2);
+
+        section("A slot says what it is, in words and not only in a colour");
+        // The picker's row text, checked here because the window that draws it has no test root. The
+        // "(expired)" is the load-bearing part: without it the only difference between a row that answers
+        // a query and a row that asks for a password is the hue of a 14-pixel icon.
+        SessionCache.Slot liveRow = cache.allSlots(NOW).stream()
+            .filter(slot -> slot.name().equals("org-1")).findFirst().orElse(null);
+        check("a live row names the slot and who is in it",
+              liveRow != null && liveRow.describe().startsWith("org-1 · operator"));
+        check("and does NOT say expired", liveRow != null && !liveRow.describe().contains("expired"));
+        check("a remembered row says so in words",
+              stale != null && stale.describe().contains("(expired)"));
+        check("and still names who it was", stale != null && stale.describe().contains("old"));
+
+        section("A remembered slot is forgotten, by signing out or by time");
+        check("signing it out removes the name as well as the token",
+              clearedAndGone(cache, "stale", NOW));
+        // ITS OWN cache file. Walking the whole list at a far-future instant expires every token in it,
+        // which would quietly sign the sections below out of slots they are about to assert are live --
+        // the kind of cross-talk that makes a later failure look like a bug in the thing it is checking.
+        SessionCache aged = new SessionCache(Files.createTempDirectory("read-scope-cli-aged"));
+        aged.file().getParent().toFile().deleteOnExit();
+        aged.store("ancient", new SessionCache.Entry("ancient-token", "long-ago", Audience.BACK_OFFICE,
+                                                     "wss://example:443", NOW - SessionCache.TTL_MILLIS));
+        check("it is offered while it is within its retention",
+              aged.allSlots(NOW).stream().anyMatch(slot -> slot.name().equals("ancient")));
+        long muchLater = NOW + SessionCache.REMEMBERED_MILLIS + 1;
+        check("one kept past its retention is swept",
+              aged.allSlots(muchLater).stream().noneMatch(slot -> slot.name().equals("ancient")));
+        check("and nothing of it is left in the file", nothingOnDisk(aged.file(), "ancient"));
+        check("signing in again clears the expired marker", reusedSlotIsLive(aged, NOW));
+
+        // The clock runs from when the TOKEN died, not from when the tool next looked. Stamping the
+        // moment of observation would mean a cache left alone for months started its thirty days on the
+        // day somebody reopened it -- so the cache nobody touches would hold a colleague's name longest,
+        // which is the opposite of what a retention rule is for.
+        SessionCache forgotten = new SessionCache(Files.createTempDirectory("read-scope-cli-forgotten"));
+        forgotten.file().getParent().toFile().deleteOnExit();
+        long longDead = NOW - SessionCache.TTL_MILLIS - SessionCache.REMEMBERED_MILLIS;
+        forgotten.store("abandoned", new SessionCache.Entry("abandoned-token", "someone-else",
+                                           Audience.BACK_OFFICE, "wss://example:443", longDead));
+        check("a token that died beyond the retention is never remembered at all",
+              forgotten.allSlots(NOW).isEmpty());
+        check("and nothing of it is written back", nothingOnDisk(forgotten.file(), "abandoned"));
+        forgotten.store("abandoned", new SessionCache.Entry("abandoned-token", "someone-else",
+                                           Audience.BACK_OFFICE, "wss://example:443", longDead));
+        check("the single-slot load agrees with the list walk",
+              forgotten.load(NOW, "abandoned") == null
+              && nothingOnDisk(forgotten.file(), "abandoned"));
+        // One millisecond on the other side of the line, to pin which clock is being read: measured from
+        // storedAt this is still inside the window, measured from "now" it would be too and the check
+        // would pass either way -- so the pair above, which only passes for the storedAt reading, is the
+        // one that distinguishes them.
+        forgotten.store("nearly", new SessionCache.Entry("nearly-token", "someone-else",
+                                        Audience.BACK_OFFICE, "wss://example:443", longDead + 2));
+        check("a token one millisecond inside the retention is still remembered",
+              forgotten.allSlots(NOW).stream().anyMatch(slot -> slot.name().equals("nearly")));
 
         section("Signing out of the current slot leaves NOBODY current");
         // Not the next slot along. An operator who signs out of org-1 and runs a probe must be refused for
@@ -305,6 +391,50 @@ public class SessionCacheCheck {
         } catch (IOException e) {
             return false;   // Refused for the wrong reason, which is not the same as refused.
         }
+    }
+
+    /**
+     * Whether the file holds no token for this slot — read as text, because that is where it would be.
+     *
+     * <p>A missing file counts, and the guard is not a nicety: without it this throws when the slot was
+     * deleted outright, and an exception aborts the whole check class — so a regression that deleted too
+     * much would take the checks that WOULD have named it down with it, and print nothing that says so.
+     */
+    static boolean noTokenOnDisk(Path cacheFile, String slot) throws IOException {
+        return !Files.exists(cacheFile)
+               || Files.readAllLines(cacheFile).stream().noneMatch(l -> l.startsWith(slot + ".token="));
+    }
+
+    /** Whether the file mentions this slot at all. */
+    static boolean nothingOnDisk(Path cacheFile, String slot) throws IOException {
+        return !Files.exists(cacheFile)
+               || Files.readAllLines(cacheFile).stream().noneMatch(l -> l.startsWith(slot + "."));
+    }
+
+    static boolean clearedAndGone(SessionCache cache, String slot, long now) throws IOException {
+        cache.clear(slot);
+        return cache.allSlots(now).stream().noneMatch(s -> s.name().equals(slot))
+               && nothingOnDisk(cache.file(), slot);
+    }
+
+    /**
+     * A slot that expired and was signed into again must read as live, with no marker left over.
+     *
+     * <p>Expires it here rather than taking one that happens to be stale, so the check cannot pass against
+     * a slot that was never remembered in the first place.
+     */
+    static boolean reusedSlotIsLive(SessionCache cache, long now) throws IOException {
+        String slot = "reused";
+        cache.store(slot, new SessionCache.Entry("first-token", "someone", Audience.BACK_OFFICE,
+                                                 "wss://example:443", now - SessionCache.TTL_MILLIS));
+        if (cache.allSlots(now).stream().filter(s -> s.name().equals(slot)).anyMatch(SessionCache.Slot::live))
+            return false;   // it has to be remembered before signing in again proves anything
+        cache.store(slot, new SessionCache.Entry("second-token", "someone", Audience.BACK_OFFICE,
+                                                 "wss://example:443", now));
+        return cache.allSlots(now).stream()
+                    .filter(s -> s.name().equals(slot)).allMatch(SessionCache.Slot::live)
+               && Files.readAllLines(cache.file()).stream()
+                       .noneMatch(l -> l.startsWith(slot + ".expiredAt="));
     }
 
     static boolean clearTwiceSucceeds(SessionCache cache) {

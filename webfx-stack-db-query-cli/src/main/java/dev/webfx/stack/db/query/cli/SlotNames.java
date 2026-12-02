@@ -113,8 +113,8 @@ public final class SlotNames {
      * persisting something derived from a cart uuid, which is a credential and does not belong on disk.
      *
      * @param slot   the slot about to be written, named in the message
-     * @param held   what is in it, or null when it is free (an expired entry is deleted by the cache, so it
-     *               arrives here as null)
+     * @param held   what is in it, or null when it is free — which includes a slot whose token has
+     *               expired, since the cache drops the token and {@code load} then answers null for it
      * @param username the caller label this sign-in will cache — for a device login, the operator's label
      * @param arm    the arm being signed into
      * @param server the endpoint, as {@code ServerEndpoint.describe()} canonicalises it, which is the form
