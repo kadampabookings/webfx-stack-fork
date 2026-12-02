@@ -83,6 +83,56 @@ public final class StatementBlocksCheck {
         check("whatever the caret is doing", StatementBlocks.at(one, 0).text().equals(one)
                                              && StatementBlocks.at(one, one.length()).text().equals(one));
 
+        section("The caret says where it is in BOTH numberings, because a refusal uses the second");
+        // The case this was written for, typed out as it was on screen. The window sends ONE block, so a
+        // parser refusing with "Error in line 3, column 9" is counting inside that block -- and the
+        // editor's own line 3 is a different line, with nothing wrong on it. Getting this wrong sends
+        // somebody to hunt a syntax error two lines above the one they typed.
+        String pad = "select name,country.name from Organization order by name limit 20\n"
+                   + "\n"
+                   + "select firstName,lastName\n"
+                   + "  from Person\n"
+                   + " where2 frontendAccount=:fa\n";
+        int faulty = pad.indexOf("frontendAccount");
+        String readout = StatementBlocks.caretDescription(pad, faulty);
+        check("the editor's own line and column come first", readout.startsWith("Ln 5, Col 9"));
+        check("and the statement's own numbering follows, in the words the refusal uses",
+              readout.contains("line 3, column 9 of statement 2"));
+
+        // The half that keeps it from being noise: one statement at the top numbers its lines the way the
+        // editor does, so there is nothing to add and nothing is added.
+        String single = "select name\n  from Organization";
+        check("a lone statement at the top says one thing only",
+              StatementBlocks.caretDescription(single, single.indexOf("Organization"))
+                             .equals("Ln 2, Col 8"));
+        check("and the first character is line 1, column 1 -- counted from one, as a refusal counts",
+              StatementBlocks.caretDescription(single, 0).equals("Ln 1, Col 1"));
+
+        // A caret resting on the blank line BETWEEN two statements. at() answers with the one above,
+        // correctly, because that is what Run would run -- but the caret is not inside it, so naming a
+        // line within it would point at a place the caret is not.
+        int betweenTwo = pad.indexOf("\n\n") + 1;
+        check("a caret between statements gets the editor's numbering alone",
+              StatementBlocks.caretDescription(pad, betweenTwo).equals("Ln 2, Col 1"));
+
+        section("A statement's own numbering survives the strip that made it");
+        // The block's text is stripped, which can only shorten its FIRST line -- so line one's columns
+        // shift and no other line's do. An indented first line is the case that proves which.
+        String indented = "select 1 from A\n\n      select firstName\n        from Person";
+        StatementBlocks.Block second = StatementBlocks.at(indented, indented.indexOf("firstName"));
+        check("the caret is in the second statement", second.text().startsWith("select firstName"));
+        check("line one's columns are counted from the statement, not the editor",
+              StatementBlocks.positionIn(indented, second, indented.indexOf("firstName"))
+                             .equals(new TextOffsets.Position(1, 8)));
+        check("while the editor still calls it column 14",
+              TextOffsets.positionOf(indented, indented.indexOf("firstName"))
+                         .equals(new TextOffsets.Position(3, 14)));
+        check("and a later line keeps the indentation it was typed with",
+              StatementBlocks.positionIn(indented, second, indented.indexOf("from Person"))
+                             .equals(new TextOffsets.Position(2, 9)));
+        check("a caret outside the block it is asked about answers nothing",
+              StatementBlocks.positionIn(indented, second, 0) == null);
+
         System.out.println();
         System.out.println("StatementBlocksCheck: " + pass + " passed, " + fail + " failed");
         System.exit(fail == 0 ? 0 : 1);

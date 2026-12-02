@@ -78,6 +78,73 @@ public final class StatementBlocks {
     }
 
     /**
+     * Where a caret sits inside its OWN statement — the frame the server reports errors in.
+     *
+     * <p>This is the whole reason the method exists, and it is not obvious from the outside. The window
+     * does not send the editor's text; it sends ONE block, stripped. So a parser refusing with "line 3,
+     * column 9" is counting within that block, and the third line of a block that begins at the editor's
+     * fifth line is the editor's seventh. Reading the error against the editor's own line numbers sends
+     * you to a line with nothing wrong on it.
+     *
+     * <p>Columns match the editor's on every line but the FIRST: {@code strip()} takes the leading
+     * whitespace off the block as a whole, which can only shorten line one.
+     *
+     * <p>Bounded by the statement's BODY, not by its span. A block runs to the start of the blank line
+     * that ended it, so a caret resting on that blank line is inside the span while being visibly past
+     * the text — and clamping it gave "line 1, column 65" for a caret the editor was drawing on line 2.
+     * Answering nothing there is the honest result, and the caller then shows the editor's numbering
+     * alone. The check caught this; the first version of this method did not.
+     *
+     * @return null when there is no block, or the caret is not on the statement's own text
+     */
+    public static TextOffsets.Position positionIn(String text, Block block, int caret) {
+        if (text == null || block == null)
+            return null;
+        int bodyStart = bodyStart(text, block);
+        int bodyEnd = bodyStart + block.text().length();   // one past the last character, which is a place
+        if (caret < bodyStart || caret > bodyEnd)
+            return null;
+        return TextOffsets.positionOf(block.text(), caret - bodyStart);
+    }
+
+    /** The first character of the block's own text, past the whitespace {@code strip()} removed. */
+    private static int bodyStart(String text, Block block) {
+        int index = block.start();
+        while (index < block.end() && Character.isWhitespace(text.charAt(index)))
+            index++;
+        return index;
+    }
+
+    /**
+     * Where the caret is, in the editor's numbering and — when they differ — in the statement's.
+     *
+     * <p>Both, because the two frames are both needed and neither is enough. The editor's is what somebody
+     * reads off the screen and what moves the caret; the statement's is what a refusal names. Saying only
+     * the first makes an error message unfindable, and saying only the second makes the readout disagree
+     * with the box it sits under.
+     *
+     * <p>The second half appears only when it says something new. One statement at the top of the box
+     * numbers its lines the same way the editor does, and a readout that repeated itself there would be
+     * noise in the common case to serve the uncommon one.
+     *
+     * <p>A caret on a blank line BETWEEN statements gets the editor half alone. {@link #at} answers with
+     * the statement above — correctly, since that is the one Run would run — but the caret is not in it,
+     * so naming a line within it would be pointing at a place the caret is not.
+     */
+    public static String caretDescription(String text, int caret) {
+        TextOffsets.Position editor = TextOffsets.positionOf(text, caret);
+        String where = "Ln " + editor.line() + ", Col " + editor.column();
+        Block block = at(text, caret);
+        TextOffsets.Position inStatement = positionIn(text, block, caret);
+        if (inStatement == null || inStatement.equals(editor))
+            return where;
+        List<Block> blocks = all(text);
+        String which = blocks.size() > 1 ? " of statement " + (blocks.indexOf(block) + 1)
+                                         : " of the statement";
+        return where + "  ·  line " + inStatement.line() + ", column " + inStatement.column() + which;
+    }
+
+    /**
      * The statement the caret is in, or the nearest one when it sits on a blank line between two.
      *
      * <p>Nearest means the one ABOVE. Somebody who has just finished typing a statement and pressed
