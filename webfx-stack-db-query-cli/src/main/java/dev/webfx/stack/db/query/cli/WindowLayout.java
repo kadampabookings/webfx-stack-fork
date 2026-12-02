@@ -38,6 +38,8 @@ public final class WindowLayout {
     private static final String DARK_MODE = "darkMode";
     private static final String PANEL = "panel";
     private static final String SHOW_STATEMENT = "showStatement";
+    private static final String RERUN_NEW_TAB = "rerunOpensNewTab";
+    private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
     private static final String TIMEOUT_SECONDS = "statementTimeoutSeconds";
 
@@ -68,6 +70,24 @@ public final class WindowLayout {
      * "what did I ask to get this?" — has no other reliable answer once the editor has moved on.
      */
     public static final boolean DEFAULT_SHOW_STATEMENT = true;
+
+    /**
+     * Whether a repeat lands beside the result it repeats rather than on top of it. Off, because the
+     * ordinary reason to repeat is that the answer may have moved on, and that is one answer, not two —
+     * and a result worth keeping beside its repeat can be pinned, which already says so.
+     */
+    public static final boolean DEFAULT_RERUN_NEW_TAB = false;
+
+    /**
+     * Whether a repeat asks as whoever is selected now rather than as the caller that produced it. Off,
+     * because "rerun" means repeat: the values and the session are as much the question as the statement
+     * is, and a repeat that silently changed either would be a new question wearing the old one's label.
+     *
+     * <p>On, it becomes the other useful thing — the same question put to somebody else, which is the
+     * comparison this whole window is for. Both are wanted; only one can be the default, and the one
+     * that cannot surprise anybody wins.
+     */
+    public static final boolean DEFAULT_RERUN_CURRENT_SESSION = false;
 
     /** The editor's point size, and the range a window stays usable in. */
     public static final int DEFAULT_EDITOR_FONT_SIZE = 13, MIN_EDITOR_FONT_SIZE = 9, MAX_EDITOR_FONT_SIZE = 24;
@@ -187,6 +207,18 @@ public final class WindowLayout {
         return value == null ? DEFAULT_SHOW_STATEMENT : Boolean.parseBoolean(value);
     }
 
+    /** Whether a repeat opens a tab of its own. */
+    public boolean rerunOpensNewTab() {
+        String value = read().getProperty(RERUN_NEW_TAB);
+        return value == null ? DEFAULT_RERUN_NEW_TAB : Boolean.parseBoolean(value);
+    }
+
+    /** Whether a repeat asks as the caller selected now, rather than as the one that produced it. */
+    public boolean rerunUsesCurrentSession() {
+        String value = read().getProperty(RERUN_CURRENT_SESSION);
+        return value == null ? DEFAULT_RERUN_CURRENT_SESSION : Boolean.parseBoolean(value);
+    }
+
     /** Which tool the panel was showing, or the default when the remembered one means nothing any more. */
     public String panel() {
         String value = read().getProperty(PANEL);
@@ -209,6 +241,14 @@ public final class WindowLayout {
     /** Writes whether results show their statement. */
     public void saveShowStatement(boolean showing) {
         put(SHOW_STATEMENT, String.valueOf(showing));
+    }
+
+    public void saveRerunOpensNewTab(boolean newTab) {
+        put(RERUN_NEW_TAB, String.valueOf(newTab));
+    }
+
+    public void saveRerunUsesCurrentSession(boolean current) {
+        put(RERUN_CURRENT_SESSION, String.valueOf(current));
     }
 
     /** Writes which tool the panel is showing, for the same reason and at its own moment. */

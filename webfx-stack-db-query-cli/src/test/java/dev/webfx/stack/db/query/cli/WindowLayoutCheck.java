@@ -172,6 +172,24 @@ public final class WindowLayoutCheck {
               new WindowLayout(Files.createTempDirectory("window-layout-fresh")).showStatement()
               == WindowLayout.DEFAULT_SHOW_STATEMENT);
 
+        section("The two things a repeat can be told to do differently");
+        // Both default to OFF, so each is set to TRUE here: a getter that ignored the file and answered
+        // with the constant would pass a check written the other way round, and the file would be
+        // write-only with nobody the wiser. The same trap showStatement is checked against, inverted
+        // because the default is.
+        WindowLayout rerun = new WindowLayout(Files.createTempDirectory("window-layout-rerun"));
+        check("a fresh file repeats onto the same tab",
+              !rerun.rerunOpensNewTab() && !WindowLayout.DEFAULT_RERUN_NEW_TAB);
+        check("and repeats as the caller that produced it",
+              !rerun.rerunUsesCurrentSession() && !WindowLayout.DEFAULT_RERUN_CURRENT_SESSION);
+        rerun.saveRerunOpensNewTab(true);
+        rerun.saveRerunUsesCurrentSession(true);
+        check("both come back when they are set", rerun.rerunOpensNewTab()
+                                                  && rerun.rerunUsesCurrentSession());
+        rerun.saveRerunOpensNewTab(false);
+        check("and they are two facts, not one",
+              !rerun.rerunOpensNewTab() && rerun.rerunUsesCurrentSession());
+
         section("It holds nothing that needs protecting");
         layout.save(true, 0.3, 0.4, 0.6);
         String contents = Files.readString(layout.file());
