@@ -152,17 +152,25 @@ public final class WindowLayoutCheck {
               prefs.editorFontSize() == WindowLayout.DEFAULT_EDITOR_FONT_SIZE
               && prefs.statementTimeoutSeconds() == WindowLayout.DEFAULT_TIMEOUT_SECONDS);
 
-        section("The six facts still do not get crossed");
+        section("The remembered facts still do not get crossed");
         layout.save(true, 0.21, 0.32, 0.43);
         layout.saveDarkMode(true);
         layout.savePanel("settings");
         layout.saveEditorFontSize(17);
         layout.saveStatementTimeoutSeconds(90);
+        layout.saveShowStatement(false);
         check("every one of them is itself",
               layout.browserWidth() == 0.21 && layout.editorHeight() == 0.32
               && layout.classesHeight() == 0.43 && layout.darkMode()
               && layout.panel().equals("settings") && layout.editorFontSize() == 17
-              && layout.statementTimeoutSeconds() == 90);
+              && layout.statementTimeoutSeconds() == 90 && !layout.showStatement());
+        // Set to FALSE above on purpose: the default is true, so a getter that ignored the file would
+        // pass a test written the other way round and nobody would know it was reading a constant.
+        layout.saveShowStatement(true);
+        check("and it comes back when it is set back", layout.showStatement());
+        check("with nothing written it is the default",
+              new WindowLayout(Files.createTempDirectory("window-layout-fresh")).showStatement()
+              == WindowLayout.DEFAULT_SHOW_STATEMENT);
 
         section("It holds nothing that needs protecting");
         layout.save(true, 0.3, 0.4, 0.6);

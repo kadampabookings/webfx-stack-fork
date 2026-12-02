@@ -37,6 +37,7 @@ public final class WindowLayout {
     private static final String CLASSES_HEIGHT = "classesHeight";
     private static final String DARK_MODE = "darkMode";
     private static final String PANEL = "panel";
+    private static final String SHOW_STATEMENT = "showStatement";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
     private static final String TIMEOUT_SECONDS = "statementTimeoutSeconds";
 
@@ -61,6 +62,12 @@ public final class WindowLayout {
 
     /** The panel the left bar opens on, by the tool's own name. */
     public static final String DEFAULT_PANEL = "domain";
+
+    /**
+     * Whether a result shows the statement that produced it. On, because the question it answers —
+     * "what did I ask to get this?" — has no other reliable answer once the editor has moved on.
+     */
+    public static final boolean DEFAULT_SHOW_STATEMENT = true;
 
     /** The editor's point size, and the range a window stays usable in. */
     public static final int DEFAULT_EDITOR_FONT_SIZE = 13, MIN_EDITOR_FONT_SIZE = 9, MAX_EDITOR_FONT_SIZE = 24;
@@ -174,6 +181,12 @@ public final class WindowLayout {
         return value == null ? DEFAULT_DARK : Boolean.parseBoolean(value);
     }
 
+    /** Whether each result shows the statement that produced it. */
+    public boolean showStatement() {
+        String value = read().getProperty(SHOW_STATEMENT);
+        return value == null ? DEFAULT_SHOW_STATEMENT : Boolean.parseBoolean(value);
+    }
+
     /** Which tool the panel was showing, or the default when the remembered one means nothing any more. */
     public String panel() {
         String value = read().getProperty(PANEL);
@@ -191,6 +204,11 @@ public final class WindowLayout {
      */
     public void saveDarkMode(boolean dark) {
         put(DARK_MODE, String.valueOf(dark));
+    }
+
+    /** Writes whether results show their statement. */
+    public void saveShowStatement(boolean showing) {
+        put(SHOW_STATEMENT, String.valueOf(showing));
     }
 
     /** Writes which tool the panel is showing, for the same reason and at its own moment. */
