@@ -83,14 +83,18 @@ public class ResultOriginCheck {
               ResultRules.opensNewTab(false, false, false));
 
         section("Rerun is offered only when it could actually happen");
-        check("the ordinary case", ResultRules.offersRerun(true, true, false, true));
-        check("never while Run itself is refused", !ResultRules.offersRerun(false, true, false, true));
-        check("never with nothing to repeat", !ResultRules.offersRerun(true, false, false, true));
+        check("the ordinary case", ResultRules.offersRerun(true, true, true, false, true));
+        check("never while Run itself is refused", !ResultRules.offersRerun(false, true, true, false, true));
+        check("never with nothing to repeat", !ResultRules.offersRerun(true, false, true, false, true));
         check("an exact repeat needs its caller back",
-              !ResultRules.offersRerun(true, true, false, false));
+              !ResultRules.offersRerun(true, true, true, false, false));
         // The mode's whole point: a session that has gone for good stops being a reason to refuse.
         check("but asking as the current caller needs nothing from it",
-              ResultRules.offersRerun(true, true, true, false));
+              ResultRules.offersRerun(true, true, true, true, false));
+        check("never for a tab a scenario filled — its 'statement' is prose, not DQL",
+              !ResultRules.offersRerun(true, true, false, false, true));
+        check("not even when Settings says to repeat as the caller selected now",
+              !ResultRules.offersRerun(true, true, false, true, true));
 
         System.out.println();
         System.out.println("ResultOriginCheck: " + pass + " passed, " + fail + " failed");

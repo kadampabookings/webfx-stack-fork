@@ -43,9 +43,23 @@ public final class ResultRules {
      * run nothing offers nothing. And only an EXACT repeat can be refused for a lapsed session — asking
      * as whoever is selected now needs nothing at all from the caller that produced the tab, which is
      * what makes that mode worth having when a session has gone for good.
+     *
+     * <h3>Why "has one" and "can ask it again" are two questions</h3>
+     *
+     * <p>Because a tab's statement is also its LABEL, and not everything that fills a tab is a
+     * statement. A scenario run fills one with a name and a sentence of prose — "in-progress — Every
+     * probe whose control is being built…" — so that the result says what produced it. Asked only
+     * whether that is blank, Rerun offered itself on such a tab and would have sent the prose to the
+     * server as DQL. Nothing would have been lost but the error is the wrong shape: a button whose
+     * label promises an exact repeat, doing something that was never asked.
+     *
+     * @param hasStatement         whether this tab records what filled it
+     * @param statementIsExecutable whether that record is a statement rather than a description
      */
     public static boolean offersRerun(boolean runOffered, boolean hasStatement,
+                                      boolean statementIsExecutable,
                                       boolean usesCurrentSession, boolean originAvailable) {
-        return runOffered && hasStatement && (usesCurrentSession || originAvailable);
+        return runOffered && hasStatement && statementIsExecutable
+               && (usesCurrentSession || originAvailable);
     }
 }
