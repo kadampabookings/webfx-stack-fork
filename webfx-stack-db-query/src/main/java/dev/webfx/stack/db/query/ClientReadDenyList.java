@@ -51,6 +51,17 @@ public final class ClientReadDenyList {
             deniedTables = Collections.unmodifiableSet(next);
             version++;
         }
+        // Supersedes every watch on a column of this table, for the reason given on dropObserved: a watch
+        // beside an enforced rule reports reads that never happened.
+        //
+        // NOT capabilityColumns, deliberately and perhaps wrongly. A column declared testable and THEN
+        // covered by a table deny keeps its capability entry, so isCapabilityColumn still answers true for
+        // a column of a denied table. That is inert today — getDomainClassSqlTableName throws on the table
+        // before any column of it is asked about, in the enforcing pass — and it is the one direction this
+        // method's "enforcing supersedes" does not cover. Left alone rather than quietly changed, because
+        // dropping an entry from an ENFORCED set is a different kind of act from dropping one from a watch
+        // set, and this one wants a decision rather than a tidy-up.
+        dropObservedColumnsOf(sqlTableName);
     }
 
     /**
@@ -97,14 +108,57 @@ public final class ClientReadDenyList {
         dropObserved(sqlTableName, sqlColumnName);
     }
 
+    /**
+     * Removes a column from BOTH watch sets, because an enforced rule supersedes either kind of watch.
+     *
+     * <p>It cleared only the capability set until 2026-12-03, which made this half a function and left the
+     * flat watch standing beside a deny — the exact condition every comment in this class says must not
+     * exist. The asymmetry it produced was worse than the omission: a watch declared AFTER a deny throws,
+     * loudly, at boot; a deny declared after a watch was accepted in silence. The direction that was
+     * refused is the one that means somebody made a mistake; the direction that was accepted is the
+     * INTENDED end state of every watch, which is how it stayed unnoticed.
+     */
     private static void dropObserved(String sqlTableName, String sqlColumnName) {
-        String key = normalise(sqlTableName) + "." + normalise(sqlColumnName);
+        dropObservedKey(normalise(sqlTableName) + "." + normalise(sqlColumnName));
+    }
+
+    private static void dropObservedKey(String key) {
         if (observedCapabilityColumns.contains(key)) {
             Set<String> next = new HashSet<>(observedCapabilityColumns);
             next.remove(key);
             observedCapabilityColumns = Collections.unmodifiableSet(next);
             version++;
         }
+        if (observedColumns.contains(key)) {
+            Set<String> next = new HashSet<>(observedColumns);
+            next.remove(key);
+            observedColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /** Every watch on a column of this table, for {@link #denyTable}, which supersedes them all at once. */
+    private static void dropObservedColumnsOf(String sqlTableName) {
+        String prefix = normalise(sqlTableName) + ".";
+        Set<String> capability = withoutPrefix(observedCapabilityColumns, prefix);
+        if (capability != observedCapabilityColumns) {
+            observedCapabilityColumns = capability;
+            version++;
+        }
+        Set<String> flat = withoutPrefix(observedColumns, prefix);
+        if (flat != observedColumns) {
+            observedColumns = flat;
+            version++;
+        }
+    }
+
+    /** A copy without the keys under this prefix, or the very same set when there are none to drop. */
+    private static Set<String> withoutPrefix(Set<String> set, String prefix) {
+        Set<String> next = new HashSet<>();
+        for (String key : set)
+            if (!key.startsWith(prefix))
+                next.add(key);
+        return next.size() == set.size() ? set : Collections.unmodifiableSet(next);
     }
 
     /** Whether this column is a capability token: testable by equality, never readable. */
@@ -213,6 +267,14 @@ public final class ClientReadDenyList {
             deniedColumns = Collections.unmodifiableSet(next);
             version++;
         }
+        // Supersedes a watch on the same column rather than standing beside it. SILENT, not a throw, for
+        // the reason denyColumnExceptEqualityMatch gives: a deny arriving after a watch is what the watch
+        // was declared FOR. The watch's own instruction ("deny it INSTEAD of this line") is now enforced by
+        // the code rather than by whoever reads the comment — and that comment claimed, until 2026-12-03,
+        // that declaring both would throw at boot. It did not: this method had no guard whatsoever, so the
+        // column stayed denied AND watched, and the watch went on reporting reads the enforcing pass had
+        // refused. That number is what somebody reads to decide whether the deny can stay.
+        dropObserved(sqlTableName, sqlColumnName);
     }
 
     public static boolean isTableDenied(String sqlTableName) {

@@ -172,24 +172,118 @@ public final class ClientQueryGuard {
 
     /** The shape a refused query is logged as: tables and columns kept, string and number literals masked. */
     public static String maskLiterals(String statement) {
-        // All three quote styles the DQL lexer accepts for a string literal — single, double and backtick —
-        // because a name typed as "Jean Dupont" is as personal as one typed as 'Jean Dupont'.
-        // Unrolled and possessive, not the obvious '(?:[^']|'')*'. An alternation under a star costs a stack
-        // frame per character in java.util.regex, so that form throws StackOverflowError on a quoted literal of
-        // about five thousand characters — and the statements reaching here come from CLIENTS, on the refusal
-        // path, which nothing above catches Throwable on. Any signed-in caller could therefore have a refused
-        // query raise an Error inside this guard, and in doing so suppress the log line recording the refusal:
-        // the masking exists to keep names out of that line, and the crash happened while producing it.
-        // Unrolling alone moves the recursion from per-character to per-escaped-quote (still gone at twenty
-        // thousand '' pairs); the possessive quantifiers remove it (500,000 plain characters and 20,000 pairs
-        // both mask fine). Nothing is given up by them, [^'] being unable to match the delimiter.
-        String masked = statement
-            .replaceAll("'[^']*+(?:''[^']*+)*+'", "'?'")
-            .replaceAll("\"[^\"]*+(?:\"\"[^\"]*+)*+\"", "\"?\"")
-            .replaceAll("`[^`]*+(?:``[^`]*+)*+`", "`?`")
+        String masked = maskStringLiterals(statement)
             .replaceAll("\\b\\d+(?:\\.\\d+)?\\b", "?")
             .replaceAll("\\s+", " ")
             .trim();
         return masked.length() > 200 ? masked.substring(0, 200) + "…" : masked;
+    }
+
+    /**
+     * Replaces every string literal with {@code '?'}, keeping everything around it.
+     *
+     * <h3>Why this is a scanner and not a regular expression</h3>
+     *
+     * <p>It was a regex until 2026-12-03, and the regex was wrong twice over. First it knew SQL's {@code ''}
+     * doubling, which DQL does not have — {@code ExpressionLexer.flex} defines
+     * {@code StringSingleQuoteCharacter = [^\r\n'\\]}, has no {@code ''} rule in any of its three string
+     * states, and makes {@code "\\'"} a rule in all of them — so {@code a='jean\'SECRET'} is ONE literal to
+     * the lexer and was three tokens to the regex: it masked {@code 'jean\'} and left SECRET in the line.
+     *
+     * <p>Teaching it the escape fixed that case and introduced two worse ones, both measured rather than
+     * argued:
+     *
+     * <ul>
+     *   <li><b>It became quadratic.</b> Possessive quantifiers stop backtracking WITHIN one attempt, which
+     *       is what the old comment's probes measured; they do nothing about the engine restarting the
+     *       attempt at the next position. An escape alternative lets one attempt run to end-of-string before
+     *       failing, and an unterminated literal of {@code \'} pairs offers a fresh start position every two
+     *       characters. 64 KB of that cost 7.5 seconds against the old regex's 1 ms — from any client that
+     *       can open the socket, on the refusal path, and BEFORE the {@code REPORTED} dedup, which caps log
+     *       lines and not work. {@link #report} catches Throwable, which covers the StackOverflowError the
+     *       old comment was about; a CPU burn is not thrown.</li>
+     *   <li><b>It masked LESS than before</b> on input that is not valid DQL — which is the whole population
+     *       these log paths exist for, both of them reached only when a statement was refused or did not
+     *       compile. {@code path = 'C:\' and email = 'bob@example.org'} masked to
+     *       {@code path = '?'bob@example.org'}: the address survived, where the regex that knew nothing
+     *       about escapes had masked it.</li>
+     * </ul>
+     *
+     * <p><b>The second one is not a bug in the pattern, it is an ambiguity in the input.</b> DQL says the
+     * backslash in {@code 'C:\'} escapes the quote and the literal continues; SQL says the literal ends
+     * there. For text that parsed as neither — which is what arrives here — nothing can say which was meant,
+     * and a regex has to pick one and leak under the other reading.
+     *
+     * <p>So this scans twice, once honouring the escape and once blind to it, and masks the UNION: a
+     * character is emitted only where BOTH readings agree it is outside a literal. Safe by construction
+     * rather than by cleverness, and it cannot regress the way a pattern can, because nothing that is inside
+     * a literal under any reading of the input is ever emitted. For a well-formed statement the two readings
+     * are identical — no backslash, no disagreement — so the usual output is exactly what it was.
+     *
+     * <p>Linear, single pass per reading, no recursion and no backtracking, so the failure the old comment
+     * was written about cannot come back in any form. Plain char loops and a StringBuilder: this class
+     * compiles into the browser.
+     */
+    private static String maskStringLiterals(String statement) {
+        int n = statement.length();
+        boolean[] honouringEscapes = literalContent(statement, true);
+        boolean[] blindToEscapes = literalContent(statement, false);
+        StringBuilder out = new StringBuilder(n);
+        int i = 0;
+        while (i < n) {
+            if (!honouringEscapes[i] && !blindToEscapes[i]) {
+                out.append(statement.charAt(i++));
+                continue;
+            }
+            // A masked run always opens on the quote that started the earlier of the two readings' literals.
+            char quote = statement.charAt(i);
+            if (quote != '\'' && quote != '"' && quote != '`')
+                quote = '\'';
+            out.append(quote).append('?').append(quote);
+            while (i < n && (honouringEscapes[i] || blindToEscapes[i]))
+                i++;
+        }
+        return out.toString();
+    }
+
+    /**
+     * Marks every character belonging to a string literal — its delimiters included — under one reading of
+     * the backslash.
+     *
+     * <p>An unterminated literal runs to the end of the input and is marked all the way, so a truncated or
+     * malformed statement loses its tail rather than publishing it. A line terminator ends the literal
+     * without consuming it, because the lexer refuses a literal that spans a line: whatever follows is
+     * scanned afresh, and a quote in it opens a new literal. Both of those choices mask more, never less,
+     * which is the only direction that is safe to be wrong in here.
+     */
+    private static boolean[] literalContent(String statement, boolean honourEscapes) {
+        int n = statement.length();
+        boolean[] inLiteral = new boolean[n];
+        int i = 0;
+        while (i < n) {
+            char c = statement.charAt(i);
+            if (c != '\'' && c != '"' && c != '`') {
+                i++;
+                continue;
+            }
+            int start = i++;
+            while (i < n) {
+                char d = statement.charAt(i);
+                if (honourEscapes && d == '\\') {
+                    i += 2; // the escaped character is content whatever it is, the delimiter included
+                    continue;
+                }
+                if (d == c) {
+                    i++;
+                    break;
+                }
+                if (d == '\n' || d == '\r')
+                    break;
+                i++;
+            }
+            for (int k = start; k < Math.min(i, n); k++)
+                inLiteral[k] = true;
+        }
+        return inLiteral;
     }
 }
