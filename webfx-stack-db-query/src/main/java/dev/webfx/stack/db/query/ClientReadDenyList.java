@@ -21,6 +21,22 @@ import java.util.Set;
  * tokens. This is not the place for ordinary personal data, which needs a real read-authorisation model rather
  * than a list — a list long enough to cover it would be a policy nobody could review.
  *
+ * <h3>The one rule the declarations obey</h3>
+ *
+ * <p><b>A later declaration may only make a column STRICTER. Anything that would loosen it throws at boot.</b>
+ * The order of strictness is: a denied table, then a denied column, then a capability column (testable, never
+ * readable), then a watch (reported, never refused), then nothing. Declaring a column at a stricter level
+ * supersedes whatever it held before, silently, because that is what the earlier declaration was leading to —
+ * a watch exists precisely to become a deny. Declaring it at a looser level throws, because that is somebody
+ * restoring a rule and leaving its replacement behind.
+ *
+ * <p>This was not true until 2026-12-03, and it failed in both directions in a single day. Three deny forms
+ * superseded no watch at all, so a column sat denied AND watched and the watch reported reads the enforcing
+ * pass had refused. Worse, {@code denyColumn} did not supersede a CAPABILITY: since the reader asks
+ * {@link #isCapabilityColumn} first, a capability declared before an outright deny won, and the column that
+ * somebody had just denied stayed merely testable. Every pairing is now pinned by
+ * {@code scripts/checks/client-read-guard}, in both orders.
+ *
  * <p>Plain collections and copy-on-write rather than concurrent ones, because this class is compiled into the
  * browser as well (the query endpoints that consult it are registered in the GWT entry point) and only the
  * JRE that GWT emulates is available. Entries are added at boot and read on every client query, which is the
@@ -51,17 +67,11 @@ public final class ClientReadDenyList {
             deniedTables = Collections.unmodifiableSet(next);
             version++;
         }
-        // Supersedes every watch on a column of this table, for the reason given on dropObserved: a watch
-        // beside an enforced rule reports reads that never happened.
-        //
-        // NOT capabilityColumns, deliberately and perhaps wrongly. A column declared testable and THEN
-        // covered by a table deny keeps its capability entry, so isCapabilityColumn still answers true for
-        // a column of a denied table. That is inert today — getDomainClassSqlTableName throws on the table
-        // before any column of it is asked about, in the enforcing pass — and it is the one direction this
-        // method's "enforcing supersedes" does not cover. Left alone rather than quietly changed, because
-        // dropping an entry from an ENFORCED set is a different kind of act from dropping one from a watch
-        // set, and this one wants a decision rather than a tidy-up.
-        dropObservedColumnsOf(sqlTableName);
+        // Supersedes every watch AND every capability declared on a column of this table. A table deny is
+        // the strictest rule there is, so nothing of this table's may survive beside it: a watch would
+        // report reads that never happened, and a capability entry would claim a column of a denied table
+        // is still testable.
+        supersedeColumnsOf(sqlTableName);
     }
 
     /**
@@ -118,6 +128,24 @@ public final class ClientReadDenyList {
      * refused is the one that means somebody made a mistake; the direction that was accepted is the
      * INTENDED end state of every watch, which is how it stayed unnoticed.
      */
+    /**
+     * Removes a column's CAPABILITY entry, so an outright deny beside it is the rule that applies.
+     *
+     * <p>Only ever called from a deny that is stricter than the capability it drops. The looser direction —
+     * a capability declared after a deny — throws instead, and must keep throwing: dropping the deny there
+     * would be this class silently widening what a client may read, which is the one thing it exists to
+     * prevent.
+     */
+    private static void dropCapability(String sqlTableName, String sqlColumnName) {
+        String key = normalise(sqlTableName) + "." + normalise(sqlColumnName);
+        if (capabilityColumns.contains(key)) {
+            Set<String> next = new HashSet<>(capabilityColumns);
+            next.remove(key);
+            capabilityColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
     private static void dropObserved(String sqlTableName, String sqlColumnName) {
         dropObservedKey(normalise(sqlTableName) + "." + normalise(sqlColumnName));
     }
@@ -137,12 +165,20 @@ public final class ClientReadDenyList {
         }
     }
 
-    /** Every watch on a column of this table, for {@link #denyTable}, which supersedes them all at once. */
-    private static void dropObservedColumnsOf(String sqlTableName) {
+    /**
+     * Everything this table's columns held short of a table deny — both watches and any capability — for
+     * {@link #denyTable}, which supersedes them all at once.
+     */
+    private static void supersedeColumnsOf(String sqlTableName) {
         String prefix = normalise(sqlTableName) + ".";
-        Set<String> capability = withoutPrefix(observedCapabilityColumns, prefix);
-        if (capability != observedCapabilityColumns) {
-            observedCapabilityColumns = capability;
+        Set<String> testable = withoutPrefix(capabilityColumns, prefix);
+        if (testable != capabilityColumns) {
+            capabilityColumns = testable;
+            version++;
+        }
+        Set<String> watchedAsCapability = withoutPrefix(observedCapabilityColumns, prefix);
+        if (watchedAsCapability != observedCapabilityColumns) {
+            observedCapabilityColumns = watchedAsCapability;
             version++;
         }
         Set<String> flat = withoutPrefix(observedColumns, prefix);
@@ -267,6 +303,14 @@ public final class ClientReadDenyList {
             deniedColumns = Collections.unmodifiableSet(next);
             version++;
         }
+        // Supersedes a CAPABILITY on the same column, which until 2026-12-03 it did not — and that was the
+        // one direction in this class that silently made a column LOOSER instead of stricter. The reader
+        // asks isCapabilityColumn FIRST and returns the column when it answers true, so a capability
+        // declared before an outright deny won: the column stayed merely testable and the deny beside it
+        // never fired. The comment on denyColumnExceptEqualityMatch has warned about exactly this since it
+        // was written, and guards only the opposite order, where a capability arriving after a deny throws.
+        // Proven by probe before being fixed, and pinned by scripts/checks/client-read-guard.
+        dropCapability(sqlTableName, sqlColumnName);
         // Supersedes a watch on the same column rather than standing beside it. SILENT, not a throw, for
         // the reason denyColumnExceptEqualityMatch gives: a deny arriving after a watch is what the watch
         // was declared FOR. The watch's own instruction ("deny it INSTEAD of this line") is now enforced by
