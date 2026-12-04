@@ -17,6 +17,11 @@ public class ConnectionDetails {
     // configuration without the provider modules depending on the configuration API.
     private final int queryPoolSize;
     private final int submitPoolSize;
+    // How the connection uses TLS (never null; DatabaseSslMode.DEFAULT when not configured) and, for the modes that
+    // check the server's certificate, the PEM file of the CA(s) to trust (null when not configured). Carried here
+    // for the same reason as the pool sizes.
+    private final DatabaseSslMode sslMode;
+    private final String sslRootCertPath;
 
     public ConnectionDetails(String filePath, String databaseName, String username, String password) {
         this(null, -1, filePath, databaseName, null, username, password);
@@ -31,6 +36,10 @@ public class ConnectionDetails {
     }
 
     public ConnectionDetails(String host, int port, String filePath, String databaseName, String url, String username, String password, int queryPoolSize, int submitPoolSize) {
+        this(host, port, filePath, databaseName, url, username, password, queryPoolSize, submitPoolSize, null, null);
+    }
+
+    public ConnectionDetails(String host, int port, String filePath, String databaseName, String url, String username, String password, int queryPoolSize, int submitPoolSize, DatabaseSslMode sslMode, String sslRootCertPath) {
         this.host = host;
         this.port = port;
         this.filePath = filePath;
@@ -40,6 +49,8 @@ public class ConnectionDetails {
         this.password = password;
         this.queryPoolSize = queryPoolSize;
         this.submitPoolSize = submitPoolSize;
+        this.sslMode = sslMode != null ? sslMode : DatabaseSslMode.DEFAULT;
+        this.sslRootCertPath = sslRootCertPath;
     }
 
     public String getUrl() {
@@ -76,6 +87,14 @@ public class ConnectionDetails {
 
     public int getSubmitPoolSize() {
         return submitPoolSize;
+    }
+
+    public DatabaseSslMode getSslMode() {
+        return sslMode;
+    }
+
+    public String getSslRootCertPath() {
+        return sslRootCertPath;
     }
 
 }

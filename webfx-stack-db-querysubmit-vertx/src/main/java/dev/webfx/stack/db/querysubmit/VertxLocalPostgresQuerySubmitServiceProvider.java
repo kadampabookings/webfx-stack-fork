@@ -8,6 +8,7 @@ import dev.webfx.platform.shutdown.Shutdown;
 import dev.webfx.platform.util.Arrays;
 import dev.webfx.platform.util.vertx.VertxInstance;
 import dev.webfx.stack.db.datasource.ConnectionDetails;
+import dev.webfx.stack.db.datasource.DatabaseSslMode;
 import dev.webfx.stack.db.datasource.LocalDataSource;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.QueryResult;
@@ -26,6 +27,7 @@ import dev.webfx.stack.session.state.StateAccessor;
 import dev.webfx.stack.session.state.ThreadLocalStateHolder;
 import dev.webfx.stack.session.state.TransactionPreambleRegistry;
 import io.vertx.core.net.ClientSSLOptions;
+import io.vertx.core.net.PemTrustOptions;
 import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 import io.vertx.pgclient.SslMode;
@@ -79,17 +81,7 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
             .setDatabase(cd.getDatabaseName())
             .setUser(cd.getUsername())
             .setPassword(cd.getPassword());
-        // Use TLS when the server offers it: AWS RDS enforces rds.force_ssl=1 so the connection must
-        // be encrypted, while PREFER still falls back to plaintext for servers that don't support SSL
-        // (e.g. local dev / the current LiquidWeb host) — so this is a safe universal default.
-        connectOptions.setSslMode(SslMode.PREFER);
-        // RDS's server certificate is signed by the Amazon RDS CA, which isn't in the JVM's default
-        // trust store. Without trust config, Vert.x 5 fails cert verification and PREFER silently falls
-        // back to plaintext (which RDS then rejects with "no encryption"). trustAll keeps the connection
-        // encrypted without verifying the chain (≈ sslmode=require). To harden to full verification,
-        // replace setTrustAll(true) with setTrustOptions(new PemTrustOptions().addCertPath("rds-ca.pem"))
-        // and SslMode.VERIFY_FULL.
-        connectOptions.setSslOptions(new ClientSSLOptions().setTrustAll(true));
+        applySsl(connectOptions, cd);
 
         // Pool Options
         PoolOptions poolOptions = new PoolOptions()
@@ -98,7 +90,7 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
             .setIdleTimeoutUnit(TimeUnit.MINUTES);
 
         // Create the pool from the data object
-        log("Creating pool on server start");
+        log("Creating pool on server start (TLS: " + describeSsl(cd) + ")");
         pool = PgBuilder.pool()
             .with(poolOptions)
             .connectingTo(connectOptions)
@@ -659,6 +651,51 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
 
     private void log(String message) {
         asyncQueue.log(message);
+    }
+
+    /**
+     * TLS for the connections, from the datasource configuration ({@link ConnectionDetails#getSslMode()}).
+     *
+     * <ul>
+     * <li>{@code prefer} (the default) and {@code require} encrypt without checking the server's certificate
+     * (trustAll). That is how every connection worked before the setting existed: RDS's CA is not in the JVM's
+     * trust store, and without trust configuration Vert.x 5 fails the check and PREFER silently falls back to
+     * plaintext, which RDS (rds.force_ssl=1) rejects with "no encryption".</li>
+     * <li>{@code verify-ca} checks the certificate chain against the CA file {@link ConnectionDetails#getSslRootCertPath()}
+     * names; {@code verify-full} also requires the certificate to name the host connected to - so the configured
+     * host must be the name on the certificate (for RDS: the instance endpoint, not an IP address or a CNAME).</li>
+     * </ul>
+     *
+     * <p>A verify mode never falls back to anything weaker. A certificate the CA file does not vouch for, or one
+     * naming another host, fails the handshake; with no CA file Vert.x refuses the connection at once ("Trust options
+     * must be specified", PgConnectionFactory.checkSslMode). Every connection then fails and the DB-migration readiness
+     * gate holds /health at 503 - which does NOT stop a CodeDeploy blue/green swap: the swap is not gated by /health
+     * (staging, 2026-08-10 and again with a wrong CA file on 2026-12-04), so a wrong setting takes the environment
+     * down until the next deploy. Try a new setting on staging first. But Vert.x does NOT fail
+     * on a missing, empty or non-PEM CA file - the connection attempt hangs - so whoever builds the ConnectionDetails
+     * must check the file and pass no path when it is unusable (ModalityLocalDataSourceInitializer.caFileProblem()).
+     *
+     * <p>KEEP IN SYNC with {@code EventErasureRunner.connect()} (modality-event-server-lifecycle-plugin): it opens a
+     * dedicated connection with these same options and cannot call this without depending on this module.
+     */
+    private static void applySsl(PgConnectOptions connectOptions, ConnectionDetails cd) {
+        DatabaseSslMode mode = cd.getSslMode();
+        connectOptions.setSslMode(SslMode.valueOf(mode.name())); // same constant names
+        ClientSSLOptions sslOptions = new ClientSSLOptions();
+        if (mode.verifiesCertificate()) {
+            String caPath = cd.getSslRootCertPath();
+            if (caPath != null && !caPath.isBlank())
+                sslOptions.setTrustOptions(new PemTrustOptions().addCertPath(caPath));
+            sslOptions.setHostnameVerificationAlgorithm(mode.verifiesHostName() ? "HTTPS" : "");
+        } else if (mode != DatabaseSslMode.DISABLE)
+            sslOptions.setTrustAll(true);
+        connectOptions.setSslOptions(sslOptions);
+    }
+
+    private static String describeSsl(ConnectionDetails cd) {
+        DatabaseSslMode mode = cd.getSslMode();
+        return mode.toConfigValue() + (mode.verifiesCertificate() ? ", CA file " + cd.getSslRootCertPath()
+            : mode == DatabaseSslMode.DISABLE ? "" : ", server certificate NOT checked");
     }
 
 }
