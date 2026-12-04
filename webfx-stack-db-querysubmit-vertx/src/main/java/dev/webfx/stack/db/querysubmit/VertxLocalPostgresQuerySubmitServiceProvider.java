@@ -668,8 +668,10 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
      *
      * <p>A verify mode never falls back to anything weaker. A certificate the CA file does not vouch for, or one
      * naming another host, fails the handshake; with no CA file Vert.x refuses the connection at once ("Trust options
-     * must be specified", PgConnectionFactory.checkSslMode). Every connection then fails, so the DB-migration readiness
-     * gate holds /health at 503 and a blue/green deployment does not switch to the instance. But Vert.x does NOT fail
+     * must be specified", PgConnectionFactory.checkSslMode). Every connection then fails and the DB-migration readiness
+     * gate holds /health at 503 - which does NOT stop a CodeDeploy blue/green swap: the swap is not gated by /health
+     * (staging, 2026-08-10 and again with a wrong CA file on 2026-12-04), so a wrong setting takes the environment
+     * down until the next deploy. Try a new setting on staging first. But Vert.x does NOT fail
      * on a missing, empty or non-PEM CA file - the connection attempt hangs - so whoever builds the ConnectionDetails
      * must check the file and pass no path when it is unusable (ModalityLocalDataSourceInitializer.caFileProblem()).
      *
