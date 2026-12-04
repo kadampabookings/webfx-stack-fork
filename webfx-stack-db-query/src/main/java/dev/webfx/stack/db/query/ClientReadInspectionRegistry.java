@@ -120,8 +120,16 @@ public final class ClientReadInspectionRegistry {
         /**
          * A client read a flat-watched column. Default does nothing, so an inspector written before flat
          * watches existed keeps compiling and simply reports nothing about them.
+         *
+         * <p>The statement arrives with its literals masked, like every other method here. Saying so is not
+         * decoration: this was the one path that did NOT mask until 2026-12-03, and the thing that let it
+         * stay that way for a week was that the interface said nothing either way, so a reader of an
+         * implementation had nowhere to check the claim against.
+         *
+         * @param maskedStatement the statement, literals masked
+         * @param columns the watched columns it read
          */
-        default void onObservedColumnRead(String statement, String[] columns) {}
+        default void onObservedColumnRead(String maskedStatement, String[] columns) {}
 
         /**
          * Asked before the statement is parsed: is this caller's read one you want reported?
@@ -231,7 +239,14 @@ public final class ClientReadInspectionRegistry {
         ReadInspector currentInspector = inspector;
         if (currentInspector != null) {
             try {
-                currentInspector.onObservedColumnRead(statement, columns);
+                // MASKED, like the three paths beside it. It was not, until 2026-12-03, and nothing marked
+                // the difference: this method's own parameter is called `statement` while its siblings take
+                // a `maskedStatement`, and the interface said nothing about either — so the one implementor
+                // named ITS parameter maskedStatement, asserting the property that was not being provided.
+                // Both ends now say it. A statement's literals are where a surname, an email or a
+                // government-issued code would be, and an inspector's job is to write them somewhere durable.
+                currentInspector.onObservedColumnRead(
+                    statement == null ? "(none)" : ClientQueryGuard.maskLiterals(statement), columns);
             } catch (Throwable ignored) {
                 // Watching a query must never be able to fail one.
             }
