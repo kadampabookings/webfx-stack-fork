@@ -156,32 +156,71 @@ public final class DomainModelLoader {
                 droppedCount++;
         if (droppedCount == 0)
             return batch;
+        // Counted and reported because it is a SECOND effect of the same decision, and a silent one: these
+        // are deprecated fields whose target has just gone, and they would otherwise vanish from the model
+        // with nothing said about them. A reader who marked one field dead should see both numbers move.
+        int droppedFieldCount = 0;
+        for (int row = 0; row < fieldResult.getRowCount(); row++)
+            if (!isKept(fieldResult, row, 2 /*class_id*/, 10 /*foreign_class_id*/, reachable))
+                droppedFieldCount++;
         Console.log("Domain model: dropping " + droppedCount + " deprecated classes that no live class"
-                    + " reaches, keeping " + (classCount - droppedCount));
+                    + " reaches, keeping " + (classCount - droppedCount)
+                    + " — and with them " + droppedFieldCount + " field(s), which is every field of a"
+                    + " dropped class plus any deprecated field that pointed at one");
 
         QueryResult[] pruned = new QueryResult[results.length];
         pruned[0] = results[0];  // labels — shared across classes, and an orphan label costs nothing
         pruned[1] = results[1];  // types  — likewise
-        pruned[2] = keepReachableRows(classResult, 0 /*id*/, reachable);
-        pruned[3] = keepReachableRows(results[3], 0 /*c.id*/, reachable);
-        pruned[4] = keepReachableRows(fieldResult, 2 /*class_id*/, reachable);
-        pruned[5] = keepReachableRows(results[5], 1 /*class_id*/, reachable);
+        pruned[2] = keepReachableRows(classResult, 0 /*id*/, NO_FOREIGN_CLASS_COLUMN, reachable);
+        pruned[3] = keepReachableRows(results[3], 0 /*c.id*/, NO_FOREIGN_CLASS_COLUMN, reachable);
+        // The ONLY result whose foreign class is also tested, and the reason is in keepReachableRows.
+        pruned[4] = keepReachableRows(fieldResult, 2 /*class_id*/, 10 /*foreign_class_id*/, reachable);
+        pruned[5] = keepReachableRows(results[5], 1 /*class_id*/, NO_FOREIGN_CLASS_COLUMN, reachable);
         return new Batch<>(pruned);
     }
 
+    /** For a result that holds no foreign class of its own — every one here except the fields. */
+    private static final int NO_FOREIGN_CLASS_COLUMN = -1;
+
     /**
-     * The rows of {@code result} whose class, read from {@code classIdColumn}, survived the walk. Dropping a
-     * class without its fields is not an option: {@link #generateDomainModel} looks a field's class up and
-     * dereferences it without a null check, so an orphan field row is a NullPointerException at load.
+     * The rows of {@code result} whose class, read from {@code classIdColumn}, survived the walk — and, when
+     * {@code foreignClassIdColumn} is not {@link #NO_FOREIGN_CLASS_COLUMN}, whose foreign class survived too.
+     *
+     * <p>Dropping a class without its fields is not an option: {@link #generateDomainModel} looks a field's
+     * class up and dereferences it without a null check, so an orphan field row is a NullPointerException at
+     * load. That is what {@code classIdColumn} is for.
+     *
+     * <h3>Why the foreign class is tested as well</h3>
+     *
+     * <p>A field POINTING AT a dropped class is the quieter fault, and it does not crash — it miscompiles.
+     * {@code generateDomainModel} null-checks the foreign class builder, so the field survives with a null
+     * {@code foreignClass}, and the SQL compiler then stops treating it as a foreign key: it emits the field's
+     * own name as the column. Measured on {@code ItemFamily.account} with {@code AccountingAccount} dropped,
+     * {@code select account from ItemFamily} went from
+     * <pre>select t1.id, t1.account_id, j2.name from item_family as t1 left join accounting_account j2 ...</pre>
+     * to
+     * <pre>select t1.id, t1.account from item_family as t1</pre>
+     * and the column is {@code account_id}. So the statement compiles, passes every offline check, and fails
+     * at Postgres with an undefined column. The two-hop form throws, which is the loud half; the bare field is
+     * the silent one.
+     *
+     * <p>Dropping the field instead turns that into "Unable to resolve reference 'account' on class
+     * ItemFamily" at compile time, which is what the author of such a query should be told.
+     *
+     * <p><b>Only a DEPRECATED field can be dropped this way, which is what makes it safe.</b> A field that is
+     * not deprecated IS an edge of the walk, so its target is reachable whenever its owner is, and the test
+     * below can never fire for one. A field on a class that did not survive goes already, with its class. So
+     * the rows this removes are exactly those whose author marked the edge dead and whose target then died.
      *
      * <p>Carries the version number over and nothing else. {@code entityMapping} and {@code callSeq} are
      * per-call state that {@code QueryResultSerialCodec} does not write either, so a pruned result and the
      * snapshot taken from it agree about what a result is.
      */
-    private static QueryResult keepReachableRows(QueryResult result, int classIdColumn, Set<Object> reachable) {
+    private static QueryResult keepReachableRows(QueryResult result, int classIdColumn,
+                                                 int foreignClassIdColumn, Set<Object> reachable) {
         int rowCount = result.getRowCount(), columnCount = result.getColumnCount(), keptCount = 0;
         for (int row = 0; row < rowCount; row++)
-            if (reachable.contains(result.getValue(row, classIdColumn)))
+            if (isKept(result, row, classIdColumn, foreignClassIdColumn, reachable))
                 keptCount++;
         if (keptCount == rowCount)
             return result;
@@ -190,7 +229,7 @@ public final class DomainModelLoader {
                                                          : QueryResultBuilder.create(keptCount, columnNames);
         int keptRow = 0;
         for (int row = 0; row < rowCount; row++) {
-            if (!reachable.contains(result.getValue(row, classIdColumn)))
+            if (!isKept(result, row, classIdColumn, foreignClassIdColumn, reachable))
                 continue;
             for (int column = 0; column < columnCount; column++)
                 builder.setValue(keptRow, column, result.getValue(row, column));
@@ -199,6 +238,18 @@ public final class DomainModelLoader {
         QueryResult kept = builder.build();
         kept.setVersionNumber(result.getVersionNumber());
         return kept;
+    }
+
+    /** A row survives when its own class did, and when the class it points at did — see keepReachableRows. */
+    private static boolean isKept(QueryResult result, int row, int classIdColumn, int foreignClassIdColumn,
+                                  Set<Object> reachable) {
+        if (!reachable.contains(result.getValue(row, classIdColumn)))
+            return false;
+        if (foreignClassIdColumn == NO_FOREIGN_CLASS_COLUMN)
+            return true;
+        Object foreignClassId = result.getValue(row, foreignClassIdColumn);
+        // A null foreign class is the ordinary case: most fields are not references at all.
+        return foreignClassId == null || reachable.contains(foreignClassId);
     }
 
     private Batch<QueryArgument> toQueryBatch(String... queryStrings) {
