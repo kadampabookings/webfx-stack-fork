@@ -4,6 +4,7 @@ import dev.webfx.platform.ast.AST;
 import dev.webfx.platform.ast.AstObject;
 import dev.webfx.platform.console.Console;
 import dev.webfx.stack.db.query.QueryResult;
+import dev.webfx.stack.db.query.QueryResultBuilder;
 import dev.webfx.stack.db.query.QueryService;
 import dev.webfx.extras.type.DerivedType;
 import dev.webfx.extras.type.PrimType;
@@ -19,9 +20,13 @@ import dev.webfx.stack.orm.domainmodel.builder.DomainModelBuilder;
 import dev.webfx.extras.label.Label;
 import dev.webfx.stack.db.query.QueryArgument;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * @author Bruno Salmon
@@ -61,6 +66,139 @@ public final class DomainModelLoader {
                 // 6) Fields group loading
                 "select name,class_id,fields from fields_group fg join class c on fg.class_id=c.id where c.data_model_version_id=?"
         );
+    }
+
+    /**
+     * Removes from a freshly loaded batch every deprecated class that nothing live still reaches — together with
+     * its fields, its style rows and its fields groups — and returns the pruned batch. Nothing calls this on the
+     * server: a server builds its model from the snapshot resource, so this decides what the NEXT generated
+     * DomainModelSnapshot.json holds, and therefore what a client is able to name in DQL at all.
+     *
+     * WHY NOT SIMPLY "and not deprecated" IN THE QUERIES ABOVE. A deprecated class is not an unreferenced one.
+     * A field on a LIVE class can still hold a foreign key into it, and dropping that target does not fail — it
+     * leaves the field's foreignClass null (see 5 below), so a two-hop DQL expression over it stops resolving
+     * with nothing said. Measured on the KBS3 model, which carries 137 classes of which 28 are deprecated: eight
+     * fields on live classes point into the deprecated set — Document.activity, DocumentLine.option,
+     * Event.bookingFormLayout, ItemFamily.account, ItemFamily.sector, Rate.package, SmtpAccount.quota, and the
+     * already-deprecated Event.activity. A blanket filter would have taken all 28 and broken seven of those.
+     * So the rule is reachability rather than the flag alone: start from the live classes, keep whatever they
+     * still reach by a foreign key, transitively, and drop the rest. Twenty classes come out; the eight that are
+     * pointed at stay until the fields pointing at them go.
+     *
+     * A field carrying its OWN deprecated flag does not keep its target alive. That is the single edge the walk
+     * is allowed to cut, and it is how Event.activity will let go of Activity once Document.activity follows.
+     *
+     * THE FIELD FLAG IS A DIFFERENT AXIS, AND IS DELIBERATELY NOT APPLIED TO FIELDS HERE. field.deprecated does
+     * not mean "no longer read": sixteen fields carry it, fifteen of them on live classes, and among those
+     * ItemPolicy.forceSoldOut, Event.termsUrlEn and the five ResourceConfiguration.allows* are read today by the
+     * server's policy service, by ResourceConfigurationLoader and by the React clients. Only
+     * {@link #buildSimplifiedAstModel()} honours that flag, which is why DomainModel.json already omits fields
+     * the snapshot has to keep. Filtering fields on it here would break all three callers.
+     */
+    public Batch<QueryResult> pruneUnreachableDeprecatedClasses(Batch<QueryResult> batch) {
+        QueryResult[] results = batch.getArray();
+        // Refused rather than attempted on anything that is not the batch generateDomainModelQueryBatch()
+        // produces: every index below is positional, so a shorter batch would be an index out of bounds and
+        // a differently ordered one would prune the wrong result set and say nothing. Refusing is the house
+        // rule for a model that did not arrive -- quietly doing nothing here would ship a snapshot that
+        // still holds every deprecated class, which is the bug this method exists to fix.
+        if (results == null || results.length != 6)
+            throw new IllegalArgumentException("Not a domain model batch: expected the 6 results of"
+                + " generateDomainModelQueryBatch(), got " + (results == null ? "null" : results.length));
+        QueryResult classResult = results[2], fieldResult = results[4];
+
+        // 1) The roots of the walk: every class the deprecated flag does not mark. Class ids are compared
+        //    as the raw objects the query hands back, which is what generateDomainModel() below already
+        //    does when it resolves a field's class -- so the two agree about identity by construction
+        //    rather than by a conversion that could differ.
+        Set<Object> reachable = new HashSet<>();
+        int classCount = classResult.getRowCount();
+        for (int row = 0; row < classCount; row++)
+            if (!classResult.getBoolean(row, 7 /*deprecated*/, false))
+                reachable.add(classResult.getValue(row, 0 /*id*/));
+
+        // 2) The edges: one per foreign key held by a field that is not itself deprecated.
+        Map<Object /*classId*/, List<Object /*foreignClassId*/>> edges = new HashMap<>();
+        for (int row = 0; row < fieldResult.getRowCount(); row++) {
+            Object foreignClassId = fieldResult.getValue(row, 10 /*foreign_class_id*/);
+            if (foreignClassId == null || fieldResult.getBoolean(row, 16 /*deprecated*/, false))
+                continue;
+            Object classId = fieldResult.getValue(row, 2 /*class_id*/);
+            List<Object> targets = edges.get(classId);
+            if (targets == null)
+                edges.put(classId, targets = new ArrayList<>());
+            targets.add(foreignClassId);
+        }
+
+        // 3) The fixpoint. One pass is not enough: a deprecated class kept because a live field points at it
+        //    drags along whatever ITS own live fields point at.
+        List<Object> frontier = new ArrayList<>(reachable);
+        while (!frontier.isEmpty()) {
+            List<Object> next = new ArrayList<>();
+            for (int i = 0; i < frontier.size(); i++) {
+                List<Object> targets = edges.get(frontier.get(i));
+                if (targets == null)
+                    continue;
+                for (int j = 0; j < targets.size(); j++) {
+                    Object target = targets.get(j);
+                    if (reachable.add(target))
+                        next.add(target);
+                }
+            }
+            frontier = next;
+        }
+
+        // Counted over the class rows rather than from reachable.size(), which may also hold a foreign_class_id
+        // that no class row answers to — dangling source data would otherwise read as "nothing to drop".
+        int droppedCount = 0;
+        for (int row = 0; row < classCount; row++)
+            if (!reachable.contains(classResult.getValue(row, 0 /*id*/)))
+                droppedCount++;
+        if (droppedCount == 0)
+            return batch;
+        Console.log("Domain model: dropping " + droppedCount + " deprecated classes that no live class"
+                    + " reaches, keeping " + (classCount - droppedCount));
+
+        QueryResult[] pruned = new QueryResult[results.length];
+        pruned[0] = results[0];  // labels — shared across classes, and an orphan label costs nothing
+        pruned[1] = results[1];  // types  — likewise
+        pruned[2] = keepReachableRows(classResult, 0 /*id*/, reachable);
+        pruned[3] = keepReachableRows(results[3], 0 /*c.id*/, reachable);
+        pruned[4] = keepReachableRows(fieldResult, 2 /*class_id*/, reachable);
+        pruned[5] = keepReachableRows(results[5], 1 /*class_id*/, reachable);
+        return new Batch<>(pruned);
+    }
+
+    /**
+     * The rows of {@code result} whose class, read from {@code classIdColumn}, survived the walk. Dropping a
+     * class without its fields is not an option: {@link #generateDomainModel} looks a field's class up and
+     * dereferences it without a null check, so an orphan field row is a NullPointerException at load.
+     *
+     * <p>Carries the version number over and nothing else. {@code entityMapping} and {@code callSeq} are
+     * per-call state that {@code QueryResultSerialCodec} does not write either, so a pruned result and the
+     * snapshot taken from it agree about what a result is.
+     */
+    private static QueryResult keepReachableRows(QueryResult result, int classIdColumn, Set<Object> reachable) {
+        int rowCount = result.getRowCount(), columnCount = result.getColumnCount(), keptCount = 0;
+        for (int row = 0; row < rowCount; row++)
+            if (reachable.contains(result.getValue(row, classIdColumn)))
+                keptCount++;
+        if (keptCount == rowCount)
+            return result;
+        String[] columnNames = result.getColumnNames();
+        QueryResultBuilder builder = columnNames == null ? QueryResultBuilder.create(keptCount, columnCount)
+                                                         : QueryResultBuilder.create(keptCount, columnNames);
+        int keptRow = 0;
+        for (int row = 0; row < rowCount; row++) {
+            if (!reachable.contains(result.getValue(row, classIdColumn)))
+                continue;
+            for (int column = 0; column < columnCount; column++)
+                builder.setValue(keptRow, column, result.getValue(row, column));
+            keptRow++;
+        }
+        QueryResult kept = builder.build();
+        kept.setVersionNumber(result.getVersionNumber());
+        return kept;
     }
 
     private Batch<QueryArgument> toQueryBatch(String... queryStrings) {
