@@ -26,8 +26,15 @@ public final class ParserDomainModelReaderImpl implements ParserDomainModelReade
         if (domainClass instanceof DomainClass dc)
             return dc;
         DomainClass domainModelClass = domainModel.getClass(domainClass);
+        // Message only, and the same two cases CompilerDomainModelReaderImpl.getDomainClass distinguishes:
+        // this throws either way, as it always has. null is what a statement naming an absent class arrives
+        // with -- DqlStatementBuilder.propagateDomainClasses leaves buildingClass null when the name matches
+        // neither a domain class nor a CTE alias, and the NAME is lost by the time the failure is raised here.
+        // Reporting that as "Domain class 'null' not found" sent a reader looking for a class called null.
         if (domainModelClass == null)
-            throw new IllegalArgumentException("Domain class '" + domainClass + "' not found in domain model");
+            throw new IllegalArgumentException(domainClass == null
+                ? "This statement names a class the domain model does not hold"
+                : "Domain class '" + domainClass + "' not found in domain model");
         return domainModelClass;
     }
 

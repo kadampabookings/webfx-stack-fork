@@ -307,11 +307,20 @@ public final class ExpressionSqlCompiler {
                 Object[] entityArr = (Object[]) entity;
                 String alias = (String) entityArr[1];
                 if (entityArr.length > 2) {
-                    // CTE reference: {domainClass, alias, cteName}
+                    // CTE reference: {domainClass, alias, cteName}. The emitted SQL reads the CTE, not the base
+                    // table, and the CTE's own body is a select built through buildCommonSqlOrder — so it is
+                    // already tier-checked AND scoped there. Nothing to add here.
                     String cteName = (String) entityArr[2];
                     String realTableName = modelReader.getDomainClassSqlTableName(entityArr[0]);
                     sqlBuild.registerCteFromTable(cteName, realTableName, alias);
                 } else {
+                    // A plain comma-join additional-FROM base table: `from A a, B b`. B is a second root the
+                    // statement reads, but it is registered as a bare table and never gets its own
+                    // buildCommonSqlOrder — so neither the tier check at the root nor the row scope reaches it.
+                    // Refuse it here (stricter than the root tier: it must be freely public, since nothing
+                    // governs a comma-joined entity). Same isCompilingScopeCondition guard as the root check.
+                    if (!sqlBuild.isCompilingScopeCondition())
+                        ClientReadTier.refuseIfUnreadableAsAdditionalFrom(entityArr[0], sqlBuild.getScopeToken());
                     sqlBuild.registerFromTable(modelReader.getDomainClassSqlTableName(entityArr[0]), alias);
                 }
             }
@@ -408,6 +417,14 @@ public final class ExpressionSqlCompiler {
             callerWhereStart = whereBuilder.length();
             compileExpression(dqlStatement.getWhere(), new Options(sqlBuild, SqlClause.WHERE, null, grouped, false, false, modelReader));
         }
+        // Read tier. Refused at THIS point rather than in the shape read by the guard, for the one shape that
+        // escapes that shape: a CTE body or subquery rooted at a class the caller's tier may not root. The
+        // guard keys on the statement's single root; this fires once per select the compiler builds, so the
+        // Letter in `with l as (select id from Letter) select … from Event` is caught where it is built. Same
+        // isCompilingScopeCondition guard as the scope below: a server-authored condition is not a client read.
+        // A refusal throws and abandons the compile, so no SQL runs — see ClientReadTier for why it must.
+        if (!sqlBuild.isCompilingScopeCondition())
+            ClientReadTier.refuseIfUnreadable(dqlStatement.getDomainClass(), sqlBuild.getScopeToken());
         // Data scope. ANDed into the where of EVERY select the compiler builds, which is what makes it reach
         // a subquery, a CTE body and each branch of a union without any of them being named here. Compiled
         // like any other expression, so the denying reader sees every column it touches and its parameters
