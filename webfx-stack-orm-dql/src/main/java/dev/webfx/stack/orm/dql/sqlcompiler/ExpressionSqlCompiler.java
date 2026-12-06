@@ -33,6 +33,37 @@ public final class ExpressionSqlCompiler {
      */
     private static final ThreadLocal<Object> COMPILING_SCOPE_TOKEN = new ThreadLocal<>();
 
+    /**
+     * The parameter list of the select statement being compiled on this thread, shared by every ROOT build it
+     * is compiled from: CTE bodies, the main select, union branches and full-select lateral subqueries. Each of
+     * those is a build with no parent, and each used to number its named parameters in a list of its own from
+     * the same slot -- so two different caller values could both be emitted as {@code $1} and then bound to
+     * whichever name the merge saw first. See {@link SqlBuild#joinStatementParameterNames}.
+     *
+     * <p>Opened by the outermost select entry point and closed in a finally; a root compiled while one is open
+     * joins it instead of opening its own. Thread-local for the reason {@link #COMPILING_SCOPE_TOKEN} is:
+     * compilation is synchronous and does not leave the thread.
+     */
+    private static final ThreadLocal<StatementParameters> STATEMENT_PARAMETERS = new ThreadLocal<>();
+
+    private static final class StatementParameters {
+        final List<String> names = new ArrayList<>();
+        final int positionalCount;
+        StatementParameters(int positionalCount) { this.positionalCount = positionalCount; }
+    }
+
+    /** Runs a select compilation inside the statement's shared parameter list, opening it if none is open. */
+    private static <T> T inStatement(int positionalCount, java.util.function.Supplier<T> compilation) {
+        if (STATEMENT_PARAMETERS.get() != null)
+            return compilation.get(); // a root inside a statement already being compiled: join it
+        STATEMENT_PARAMETERS.set(new StatementParameters(positionalCount));
+        try {
+            return compilation.get();
+        } finally {
+            STATEMENT_PARAMETERS.remove();
+        }
+    }
+
     /** Compiles {@code statement} under {@code scopeToken}, with the scope conditions of that scope added. */
     public static SqlCompiled compileForScope(DqlStatement statement, Object scopeToken, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
         Object previous = COMPILING_SCOPE_TOKEN.get();
@@ -114,16 +145,19 @@ public final class ExpressionSqlCompiler {
     }
 
     public static SqlCompiled compileWithSelect(WithSelect withSelect, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
-        // Compile each CTE and build the WITH prefix
-        StringBuilder withPrefix = new StringBuilder("with ");
-        List<String> allParamNames = new ArrayList<>();
-        boolean first = true;
         // As for a union: the CTE bodies and the main select are one statement with one parameter list.
         List<Select<?>> allSelects = new ArrayList<>();
         for (Object cteEntry : withSelect.getCtes())
             allSelects.add((Select<?>) ((Object[]) cteEntry)[1]);
         allSelects.add(withSelect.getMainSelect());
         int positionalCount = maxPositionalParameterIndex(allSelects);
+        return inStatement(positionalCount, () -> compileWithSelectBody(withSelect, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount));
+    }
+
+    private static SqlCompiled compileWithSelectBody(WithSelect withSelect, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, int positionalCount) {
+        // Compile each CTE and build the WITH prefix
+        StringBuilder withPrefix = new StringBuilder("with ");
+        boolean first = true;
         for (Object cteEntry : withSelect.getCtes()) {
             Object[] cte = (Object[]) cteEntry;
             if (!first) withPrefix.append(", ");
@@ -133,23 +167,16 @@ public final class ExpressionSqlCompiler {
             // AS MATERIALIZED forces Postgres to compute the CTE once: PG12+ inlines
             // single-reference CTEs by default, re-executing the body inside any correlated
             // subquery that references it (which defeats a precomputation CTE entirely).
-            withPrefix.append(cteAlias).append(cte.length > 2 && Boolean.TRUE.equals(cte[2]) ? " as materialized (" : " as (").append(cteCompiled.getSql()).append(")");
-            // Merge parameter names (preserving order, deduplicating)
-            for (String param : cteCompiled.getParameterNames())
-                if (!allParamNames.contains(param))
-                    allParamNames.add(param);
+            withPrefix.append(SqlBuild.cteSqlName(cteAlias)).append(cte.length > 2 && Boolean.TRUE.equals(cte[2]) ? " as materialized (" : " as (").append(cteCompiled.getSql()).append(")");
             first = false;
         }
         withPrefix.append(' ');
         // Compile the main select with the same flags as a regular select
         SqlCompiled mainCompiled = compileSelect(withSelect.getMainSelect(), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount);
-        // Merge main select parameter names
-        for (String param : mainCompiled.getParameterNames())
-            if (!allParamNames.contains(param))
-                allParamNames.add(param);
-        // Combine WITH prefix + main SQL
+        // Every root joined the statement's one parameter list, so the main select's list IS the statement's:
+        // nothing to merge, and nothing that could be merged in the wrong order.
         String combinedSql = withPrefix.toString() + mainCompiled.getSql();
-        return new SqlCompiled(combinedSql, mainCompiled.getCountSql(), allParamNames, true,
+        return new SqlCompiled(combinedSql, mainCompiled.getCountSql(), mainCompiled.getParameterNames(), true,
                 null, mainCompiled.getQueryMapping(), mainCompiled.getSqlUncompilableCondition(), mainCompiled.isCacheable(), positionalCount);
     }
 
@@ -167,11 +194,16 @@ public final class ExpressionSqlCompiler {
         for (Object unionEntryObj : union.getUnions())
             branches.add((Select<?>) ((Object[]) unionEntryObj)[1]);
         int positionalCount = maxPositionalParameterIndex(branches);
+        return inStatement(positionalCount, () -> compileUnionBody(union, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount));
+    }
+
+    private static SqlCompiled compileUnionBody(Union union, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, int positionalCount) {
         SqlBuild firstBuild = buildSelect(union.getFirstSelect(), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader, positionalCount);
         SqlCompiled firstCompiled = firstBuild.toSqlCompiled(); // freezes the first branch's SQL
         // Branches are parenthesized so a per-branch order by/limit/offset remains valid SQL
         StringBuilder sql = new StringBuilder("(").append(firstCompiled.getSql()).append(')');
-        List<String> allParamNames = new ArrayList<>(firstCompiled.getParameterNames());
+        // The statement's one list, which every branch joins (see STATEMENT_PARAMETERS).
+        List<String> allParamNames = firstCompiled.getParameterNames();
         boolean cacheable = firstCompiled.isCacheable();
         for (Object unionEntryObj : union.getUnions()) {
             Object[] unionEntry = (Object[]) unionEntryObj;
@@ -179,11 +211,6 @@ public final class ExpressionSqlCompiler {
             Select<?> branchSelect = (Select<?>) unionEntry[1];
             SqlCompiled branchCompiled = compileSelect(branchSelect, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount);
             sql.append(unionAll ? " union all (" : " union (").append(branchCompiled.getSql()).append(')');
-            // Merge named parameters (preserving order, deduplicating) — positional $N parameters
-            // keep their index across branches, so they need no merging
-            for (String param : branchCompiled.getParameterNames())
-                if (!allParamNames.contains(param))
-                    allParamNames.add(param);
             cacheable &= branchCompiled.isCacheable();
         }
         if (union.getOrderBy() != null)
@@ -257,8 +284,9 @@ public final class ExpressionSqlCompiler {
     }
 
     private static SqlCompiled compileSelect(Select select, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, Integer forcedPositionalCount) {
-        SqlBuild sqlBuild = buildSelect(select, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader, forcedPositionalCount);
-        return sqlBuild.toSqlCompiled();
+        return inStatement(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(select), () ->
+            buildSelect(select, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader, forcedPositionalCount)
+                .toSqlCompiled());
     }
 
     // Insert compilation
@@ -353,8 +381,17 @@ public final class ExpressionSqlCompiler {
         // count the same references twice. A union branch or a CTE body IS a root by this test, yet the
         // branches end up in ONE statement sharing ONE parameter list — so each is handed the maximum taken
         // across all of them, rather than computing its own and numbering over a block the others also use.
-        if (parent == null)
-            sqlBuild.setNamedParameterOffset(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(dqlStatement));
+        if (parent == null) {
+            StatementParameters statement = STATEMENT_PARAMETERS.get();
+            if (statement != null && dqlStatement instanceof Select) {
+                // One list and one offset for the whole statement (see STATEMENT_PARAMETERS). The outer
+                // statement's positional count already covers this root's own $n: maxPositionalParameterIndex
+                // walks CTE bodies, union branches and lateral subqueries.
+                sqlBuild.joinStatementParameterNames(statement.names);
+                sqlBuild.setNamedParameterOffset(statement.positionalCount);
+            } else
+                sqlBuild.setNamedParameterOffset(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(dqlStatement));
+        }
         return sqlBuild;
     }
 
