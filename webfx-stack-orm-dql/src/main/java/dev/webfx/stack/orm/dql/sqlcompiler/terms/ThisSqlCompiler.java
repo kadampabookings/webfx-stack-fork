@@ -37,9 +37,9 @@ public final class ThisSqlCompiler extends AbstractTermSqlCompiler<This> {
         if (scopeRowClass == null || scopeRowAlias == null)
             throw new IllegalArgumentException("'this' means the row a data scope condition is filtering,"
                 + " so it is only compilable inside such a condition - there is no row for it to stand for here");
-        // fieldId null and generateQueryMapping false: a correlation term names no field of the result, and
-        // addColumnInClause only builds a mapping for the SELECT clause anyway. isBoolean false: a primary key.
-        o.build.addColumnInClause(scopeRowAlias, o.modelReader.getDomainClassPrimaryKeySqlColumnName(scopeRowClass),
-            null, null, o.clause, o.separator, o.grouped, false, false);
+        // The scoped row's alias is a SQL alias, so it is emitted as it stands rather than resolved again as
+        // a logical alias from this build - see SqlBuild.addSqlAliasColumnInClause for what that would allow.
+        o.build.addSqlAliasColumnInClause(scopeRowAlias, o.modelReader.getDomainClassPrimaryKeySqlColumnName(scopeRowClass),
+            o.clause, o.separator, o.grouped);
     }
 }

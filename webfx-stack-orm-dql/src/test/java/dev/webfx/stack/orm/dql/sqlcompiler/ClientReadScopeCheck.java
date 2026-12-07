@@ -269,6 +269,66 @@ public class ClientReadScopeCheck {
         checkRefused("'this' outside a scope condition is refused",
               "select id from Person p where id=this", 5);
 
+        // ALIASES THE CALLER CHOOSES. The caller writes the statement, so the caller names its rows - and SQL
+        // resolves a name to the innermost select declaring it. A scope condition correlates its subquery
+        // to the row it filters by emitting that row's alias INSIDE the subquery, so an alias of the
+        // subquery's own with the same spelling takes the reference: the correlation then compares the
+        // subquery's row with itself and no longer depends on the row being scoped. Until 2026-12-07 the
+        // subquery's generated alias came from its depth alone (tt1), so the caller only had to write it.
+        // Measured on the compiler before the fix: `... tt1.person_id=tt1.id`.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+
+        check("a caller alias spelled like a generated one does not capture 'this'",
+              "select id from Person tt1 where email=$1", 5,
+              "select tt1.id, tt1.id from person as tt1 where (tt1.email=$1) and (exists(select tt2.id from document as tt2 where tt2.event=5 and tt2.person_id=tt1.id))");
+
+        check("nor when the scoped row is reached by a join from that alias",
+              "select id from Document tt1 where person.email=$1", 5,
+              "select tt1.id, tt1.id from document as tt1 join person j2 on j2.id=tt1.person_id and (exists(select tt2.id from document as tt2 where tt2.event=5 and tt2.person_id=j2.id)) where j2.email=$1");
+
+        // The same capture from the other side: a RULE that names its own alias, against a caller who
+        // happens to use that name for the scoped row - which no caller has to be hostile to do, `p` for a
+        // person being what everybody writes. The rule's alias is emitted under a generated one instead.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document p where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+
+        check("a rule's own alias gives way to the caller's alias for the scoped row",
+              "select id from Person p where email=$1", 5,
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=5 and tt1.person_id=p.id))");
+
+        check("and is emitted as written when nothing else has that name",
+              "select id from Person q where email=$1", 5,
+              "select q.id, q.id from person as q where (q.email=$1) and (exists(select p.id from document as p where p.event=5 and p.person_id=q.id))");
+
+        // And two that are not about scope at all. "Is a join" used to be "the alias starts with j", so a
+        // caller's own alias beginning with j was left out of the FROM clause altogether; and a caller alias
+        // spelled like the next join alias was overwritten by it.
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+        check("a caller alias beginning with j is still a table of the FROM clause",
+              "select id from Person joe where email=$1", null,
+              "select joe.id, joe.id from person as joe where joe.email=$1");
+
+        check("a caller alias spelled like a join alias is not reused for a join",
+              "select id from Document j2 where person.email=$1", null,
+              "select j2.id, j2.id from document as j2 join person j3 on j3.id=j2.person_id where j3.email=$1");
+
+        // AN ALIAS WRITTEN ON A DOT PATH. `d.[person as d]` named the person join `d`, the select's own alias,
+        // and every column emitted for the document row from then on went to the person row - including the
+        // scope condition, which is compiled after the caller's where. Measured before the fix: a rule
+        // scoping Document by organization came out as `(j3.organization=5)`, a test on the PERSON.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Document".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("organization=" + scopeToken, domainClass, model())
+                : null);
+        checkRefused("a dot-path alias cannot take the name of the select's own alias",
+              "select id from Document d where d.[person as d].email=$1", 5);
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");
         if (fail > 0)
             throw new AssertionError(fail + " scope injection checks failed");
