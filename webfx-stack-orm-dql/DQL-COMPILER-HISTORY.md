@@ -28,6 +28,7 @@ Where a comment gave no date, the entry gives none.
 | H-12 | Joins are emitted in registration order | `SqlBuild.addJoinCondition2` |
 | H-13 | A CTE body does not hold its id column twice | `ExpressionSqlCompiler.buildSelect` |
 | H-14 | A subquery or CTE body may be a union; every branch is built as a select of its own | `ExpressionSqlCompiler.buildSubquery`, `compileUnion`; `SelectExpression.getQuery` |
+| H-15 | `x not in …` parses, as `not (x in …)` - no new term | `ExpressionParser.cup` |
 
 ---
 
@@ -280,3 +281,27 @@ to limit it).
 
 **Pinned by** `ClientReadScopeCheck`, `ClientReadTierCheck`, `ParameterNumberingCheck`; and, on the real
 model, `scripts/checks/account-read-scope`, `client-read-guard` and `dql-sql-corpus`.
+
+## H-15 `not in` (2026-12-07)
+
+`x not in (…)` was a parse error ("Couldn't repair and continue parse"), though `x not like …` parsed;
+the way to write it was `!(x in (…))`. Six read-scope probes written with `not in` were refused on
+staging for that reason alone.
+
+It now parses, for every right side `in` takes: a parameter, a list, a subquery, a union subquery, and
+a server term supplying several values. The grammar builds `Not(In(left, right))` - the two terms
+`!(x in …)` always built - so there is no `NotIn` term, and nothing that walks a statement (the read
+tier, the scope rules, the column walk, the two interceptors) meets anything it has not met before. The
+SQL is `not (x in (…))`, and `not (x=any($n))` for a bare array parameter. `InBuilder` still refuses a
+bare right term that is not an array-valued server term, so `id not in organization` is a parse error
+as `id in organization` is.
+
+**The null trap is SQL's, unchanged.** `x not in (select y …)` is true for no row at all once the
+subquery returns a single null `y`, and null for a row whose `x` is null. `not (x in …)` and SQL's
+`NOT IN` mean the same, so the spelling does not help: filter the nulls in the subquery
+(`where y!=null`), or write `!exists(…)`. A scope rule added to the subquery removes rows from it,
+which makes `not in` true for MORE outer rows - the outer select carries its own scope, so those are
+still only rows the caller may read.
+
+**Pinned by** `ClientReadTierCheck`, `ParameterNumberingCheck`, `ClientReadScopeCheck`; and, on the real
+model, ten statements in `scripts/checks/dql-sql-corpus`.

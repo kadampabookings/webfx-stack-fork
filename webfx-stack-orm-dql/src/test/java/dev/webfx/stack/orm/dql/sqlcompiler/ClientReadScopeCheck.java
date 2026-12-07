@@ -177,6 +177,11 @@ public class ClientReadScopeCheck {
         checkParseRefused("a column may not either", "id in organization");
         checkParses("a parameter still may", "id in $1");
         checkParses("and so does a list", "id in (1, 2)");
+        // `not in` takes the same right sides as `in`, and refuses the same ones.
+        checkParseRefused("nor may a scalar caller term take the bare 'not in' path", "id not in CALLER_PERSON");
+        checkParseRefused("nor a column", "id not in organization");
+        checkParses("not in a parameter parses", "id not in $1");
+        checkParses("and not in a list", "id not in (1, 2)");
 
         // No scope inside a scope. The condition above reads Document, and Document is scoped too - but the
         // condition is server-authored and already says what it means, so it is applied as written. Without

@@ -255,6 +255,18 @@ expr      ::= expr:left OR expr:right
 			  {: RESULT = new InBuilder(left, new SelectExpressionBuilder(select)); :}
 			| expr:left IN LPAREN union_query:union RPAREN
 			  {: RESULT = new InBuilder(left, new SelectExpressionBuilder(union)); :}
+			// `x not in ...` is `not (x in ...)`: the same two terms `!(x in ...)` builds, so nothing that walks a
+			// statement (the read tier, the scope rules, the column walk) meets a term it has not met before.
+			| expr:left NOT IN parameter:right
+			  {: RESULT = new NotBuilder(new InBuilder(left, right)); :}
+			| expr:left NOT IN field:right
+			  {: RESULT = new NotBuilder(new InBuilder(left, right, true)); :}
+			| expr:left NOT IN LPAREN val_list:right RPAREN
+			  {: RESULT = new NotBuilder(new InBuilder(left, right)); :}
+			| expr:left NOT IN LPAREN select_query:select RPAREN
+			  {: RESULT = new NotBuilder(new InBuilder(left, new SelectExpressionBuilder(select))); :}
+			| expr:left NOT IN LPAREN union_query:union RPAREN
+			  {: RESULT = new NotBuilder(new InBuilder(left, new SelectExpressionBuilder(union))); :}
 			| expr:left LIKE expr:right
 			  {: RESULT = new LikeBuilder(left, right); :}
 			| expr:left LIKE ANY LPAREN expr:right RPAREN
