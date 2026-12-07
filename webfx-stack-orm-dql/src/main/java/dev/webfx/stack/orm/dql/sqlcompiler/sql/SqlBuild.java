@@ -62,8 +62,8 @@ public final class SqlBuild {
     private final List<String> orderedAliases = new ArrayList<>();
     /**
      * The SQL aliases THIS build generated itself ({@code t1}, {@code tt1}, {@code j2}...), and among them the
-     * ones that name a join. Kept as sets rather than read back from how an alias is spelled: "is a join" used
-     * to be "starts with j", so a caller's {@code Person joe} was taken for a join and left out of the FROM.
+     * ones that name a join. Kept as sets: what an alias IS is never read back from how it is spelled, since a
+     * caller may write {@code Person joe} or {@code Document t1}. (History: H-01.)
      */
     private final Set<String> generatedAliases = new HashSet<>();
     private final Set<String> joinAliases = new HashSet<>();
@@ -210,9 +210,8 @@ public final class SqlBuild {
      * The tables this select reads, as they are written after `from`: base tables, common table expressions
      * and lateral subqueries in the order they were registered, each base table followed by its joins.
      *
-     * <p>ONE rendering for the statement and for its count. They were two copies, and the count's had no
-     * lateral branch: it looked the lateral's alias up as a table, found none, and threw a
-     * NullPointerException - on every select with a lateral, since the count is rendered for all of them.
+     * <p>ONE rendering for the statement and for its count, so the two cannot disagree about what a FROM
+     * item is - a lateral subquery, say, which is not a table. (History: H-02.)
      */
     private void appendFromItems(StringBuilder sb, boolean withAlias) {
         // Every table rendered was asked about at the gate. Checked HERE because this is the one place a
@@ -327,13 +326,12 @@ public final class SqlBuild {
      *     emitted under a generated alias instead, and the written name stays a DQL-level (logical) alias
      *     that resolves to it - declareUserAlias.
      *
-     * What this closes (security review 2026-12-07; regression cases in ClientReadScopeCheck). SQL resolves a
-     * name to the innermost select declaring it. A scope condition correlates its subquery to the row it
-     * filters by emitting that row's alias INSIDE the subquery ('this'), and the subquery's own alias was
-     * generated from its depth alone - so a caller who named the scoped row `tt1` had the correlation
-     * `tt1.person_id = tt1.id` bound entirely to the subquery's row, a test that no longer depends on the
-     * row being scoped. A rule that names its own alias (`select Person p ...`) met the same end against a
-     * caller's `Person p`, which is why rule 2 is unconditional inside a scope condition.
+     * Why. SQL resolves a name to the innermost select declaring it. A scope condition correlates its
+     * subquery to the row it filters by emitting that row's alias INSIDE the subquery ('this'). Were the
+     * subquery's own alias able to equal it, the correlation `tt1.person_id = tt1.id` would bind entirely to
+     * the subquery's row, a test that no longer depends on the row being scoped. A rule that names its own
+     * alias (`select Person p ...`) would meet the same end against a caller's `Person p`, which is why
+     * rule 2 is unconditional inside a scope condition. Pinned by ClientReadScopeCheck. (History: H-03.)
      *
      * Outside a scope condition a caller's alias that repeats an enclosing caller alias is left alone: that
      * is ordinary shadowing, it resolves the same way in DQL and in SQL, and renaming it would change the
@@ -398,13 +396,11 @@ public final class SqlBuild {
         if (logicalAliases != null && logicalAliases.containsKey(logicalAlias))
             return this;
         // An alias this select DECLARES ITSELF -- a comma-joined table, a CTE reference, a lateral -- is
-        // resolved here, before any parent is asked. That is how SQL scopes names (the innermost wins), and
-        // until 2026-12-06 DQL disagreed: a comma-join alias recorded no logical alias, so the lookup climbed
-        // to the parents and a parent's alias of the same name won. Through a server scope rule that is a
-        // security hole, not a style point: `(select p.id from Person p, Person o where o.frontendAccount=…)`
-        // injected under a client statement `with o as (…) select … from o` compiled every `o.` of the rule
-        // to the CLIENT's CTE row, and the client chose which persons passed the scope (security review
-        // 2026-12-06; regression case in scripts/checks/account-read-scope and ClientReadScopeCheck).
+        // resolved here, before any parent is asked: that is how SQL scopes names (the innermost wins), and
+        // DQL has to agree. Were a parent's alias of the same name to win, a server scope rule injected under
+        // a client statement would have its own aliases bound to rows the CLIENT declared, and the client
+        // would choose what passes the scope. Pinned by scripts/checks/account-read-scope and
+        // ClientReadScopeCheck. (History: H-04.)
         if (tableAliases.containsKey(logicalAlias) || lateralSqlMap != null && lateralSqlMap.containsKey(logicalAlias))
             return this;
         if (parent != null)
@@ -528,10 +524,10 @@ public final class SqlBuild {
      * <p>SECURITY. In Postgres a CTE name hides a table of the same name EVERYWHERE in the statement,
      * subqueries included, and unquoted names fold to lower case. Scope conditions read their tables by
      * bare name ({@code from person as p}, {@code from document as tt1}, {@code from cart ...}), and a client
-     * may name a CTE anything — so {@code with document as (select <any person id> as person_id, <own cart
-     * id> as cart_id ...) select ... from Person} made the guest rule's {@code from document} read the
-     * client's row, and returned any person (security review 2026-12-06). The DQL-level alias fix in
-     * {@link #getLogicalAliasBuild} cannot see this: it happens in Postgres's own name resolution.
+     * may name a CTE anything - so a CTE emitted under the client's own spelling,
+     * {@code with document as (...)}, would be what a scope rule's {@code from document} reads. The
+     * DQL-level alias rule in {@link #getLogicalAliasBuild} cannot see this: it happens in Postgres's own
+     * name resolution. (History: H-06.)
      *
      * <p>A quoted name containing a colon cannot equal any unquoted table name, today's or a future one.
      * The DQL alias is a lexer identifier, checked again here, so nothing can close the quote. Every place
@@ -650,8 +646,7 @@ public final class SqlBuild {
         // LinkedHashMap: joins are emitted in the FROM clause in REGISTRATION order (select-clause
         // joins first, where-clause joins last). This matters for queries with more relations than
         // join_collapse_limit (8): only the first syntactic relations are freely reorderable by the
-        // planner, so a hash-random order used to push semantically-driving joins (e.g. an
-        // account-scoping person join referenced early in the select) out of the planner's reach.
+        // planner, so the order has to be the statement's and not a hash's. (History: H-12.)
         Map<Join, Join> table1Joins = joins.computeIfAbsent(table1Alias, k -> new LinkedHashMap<>());
         Join join = new Join(table1Alias, column1Name, table2Name, column2Name, null, leftOuter);
         Join existingJoin = table1Joins.get(join); // fetching the map to see if the join already exists (see Join.equals())
@@ -669,14 +664,12 @@ public final class SqlBuild {
             recordLogicalAlias(join.table2Alias, join.table2Alias);
         else if (!table2Alias.equals(join.table2Alias)) {
             // An alias written on a dot path (`d.[person as p]`) names this join, and must not be a name
-            // already visible here. Recorded unchecked until 2026-12-07, it could be the select's OWN alias:
-            // `select ... from Document d where d.[person as d].email=$1` mapped `d` to the person join, and
-            // every column the compiler emitted for the document row afterwards - the scope condition's
-            // among them, since it is compiled after the caller's where - was emitted on the person row
-            // instead: `... and (j2.organization=5)` for a rule that scopes DOCUMENTS by organization
-            // (security review 2026-12-07; regression case in ClientReadScopeCheck). Refused rather than
-            // renamed: unlike a table alias there is nothing here to emit under another name, and a statement
-            // that reuses a visible name for a join has two meanings for it.
+            // already visible here - above all not the select's OWN alias. `d.[person as d]` would map `d` to
+            // the person join, and every column the compiler emitted for the document row afterwards - the
+            // scope condition's among them, since it is compiled after the caller's where - would be emitted
+            // on the person row instead. Refused rather than renamed: unlike a table alias there is nothing
+            // here to emit under another name, and a statement that reuses a visible name for a join has two
+            // meanings for it. Pinned by ClientReadScopeCheck. (History: H-05.)
             boolean alreadyThisJoin = logicalAliases != null && join.table2Alias.equals(logicalAliases.get(table2Alias));
             if (!alreadyThisJoin) {
                 for (SqlBuild b = this; b != null; b = b.parent)
@@ -779,11 +772,11 @@ public final class SqlBuild {
         // being compiled, and is refused by name: a scope condition is meant to be a local test on the row
         // it scopes, and the hop belongs in a subquery.
         //
-        // Reached by a join, the navigated join was appended AFTER the join whose ON clause referenced it:
+        // Reached by a join, the navigated join would be appended AFTER the join whose ON clause references it:
         //     join message j2 on j2.id=r.message_id and (j4.viewer_person_id=$3)
         //     join conversation j4 on j4.id=j2.conversation_id
         // which Postgres rejects with `missing FROM-clause entry for table "j4"` - failing closed, but at
-        // execution, with a syntax-shaped error (found by ChatReadScopeCheck's last case).
+        // execution, with a syntax-shaped error. Pinned by ChatReadScopeCheck's last case. (History: H-07.)
         //
         // At a select root it compiles to valid and correct SQL, and is refused anyway, because allowing it
         // there and refusing it at a join is the worse of both: a rule that navigates would pass every test

@@ -13,18 +13,16 @@ import java.util.List;
  * <p><b>What is structured here and what is not.</b> Inside a clause, SQL is text: the term compilers append
  * to the clause's buffer as they walk an expression ({@link #prepareAppend}), and nothing here knows where
  * one operand ends and the next begins. BETWEEN the parts of a statement it is structure, and three things
- * that used to be done by editing that text are done here by construction instead:
+ * are done here by construction rather than by editing that text (History: H-10):
  * <ol>
  *   <li><b>WHERE is the author's filter AND a list of conditions</b> ({@link #andWhere}, {@link #where}).
- *       A read-scope condition used to be added by inserting a parenthesis into the buffer at an offset
- *       remembered from before the filter was compiled, then appending. The parenthesisation is what makes
- *       the scope bind the whole filter ({@code A or B and scope} reads a whole table), so it is now a rule
- *       of how a WHERE is rendered rather than an edit somebody has to get right.</li>
+ *       The parenthesisation is what makes a read-scope condition bind the whole filter
+ *       ({@code A or B and scope} reads a whole table), so it is a rule of how a WHERE is rendered rather
+ *       than an edit somebody has to get right.</li>
  *   <li><b>Compiling an expression off to the side</b> ({@link #detached}) - to get its SQL without it
- *       landing in the statement - used to be two copies of "swap a clause's buffer in the map, compile,
- *       read it, swap it back", one of them with no finally.</li>
- *   <li><b>What KIND of statement this is</b> is asked of the build, which knows; it used to be read off
- *       which buffers happened to exist.</li>
+ *       landing in the statement - is one method, which puts the clause back in a finally.</li>
+ *   <li><b>What KIND of statement this is</b> is asked of the build, which knows; it is not read off
+ *       which buffers happen to exist.</li>
  * </ol>
  *
  * <p><b>Still text, and handled as text</b> - know these before trusting a clause's structure further than
@@ -110,8 +108,8 @@ final class SqlClauses {
      * <ul>
      *   <li>a filter with a top-level {@code or}, followed by a bare {@code and (scope)}, reads as
      *       {@code A or (B and scope)}: the scope constrains the last disjunct only, and
-     *       {@code where <anything> or <anything>} reads the whole table (missed until 2026-11-29 - and it
-     *       is the side an attacker writes);</li>
+     *       {@code where <anything> or <anything>} reads the whole table - and it is the side an attacker
+     *       writes (History: H-10);</li>
      *   <li>a condition with a top-level {@code or}, appended bare, reads as {@code (<filter> and A) or B},
      *       which returns rows the author's own filter excluded.</li>
      * </ul>

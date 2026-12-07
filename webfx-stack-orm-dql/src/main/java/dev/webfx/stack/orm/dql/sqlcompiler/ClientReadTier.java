@@ -19,9 +19,9 @@ package dev.webfx.stack.orm.dql.sqlcompiler;
  * statement actually selects — the main select, each CTE body, each branch of a union, and every subquery —
  * and never for a table reached only by a navigation join. It is the same reach {@link ClientReadScope} gets
  * from the same place, for the same structural reason: a pass over the parsed statement would be only as
- * complete as its author's memory of the grammar, and the grammar is why this was needed —
- * {@code with l as (select id from Letter) select … from Event} named a back-office class in a statement a
- * caller with no session ran, because the gate that reads the shape takes only the main select's root.
+ * complete as its author's memory of the grammar, and the grammar is why this is needed:
+ * {@code with l as (select id from Letter) select … from Event} names a back-office class in a statement
+ * whose main select's root is harmless. (History: H-11.)
  *
  * <h3>Why it THROWS, where {@link ClientReadScope} returns a condition</h3>
  *
@@ -67,8 +67,8 @@ public final class ClientReadTier {
          * injects no scope condition for it, and no policy keyed on the statement's root ever sees it. So a
          * class that is safe as a root only because something ELSE governs it — a {@code reviewed} class whose
          * own read rule narrows it, a scoped class — is NOT safe here: comma-joined, it would be read in full.
-         * Only a freely public class, which needs no governance, is. This is the hole that let
-         * {@code select p.email from Event e, Person p} read every person unscoped.
+         * Only a freely public class, which needs no governance, is. Without this,
+         * {@code select p.email from Event e, Person p} reads every person unscoped. (History: H-11.)
          */
         default String additionalFromRefusalReason(Object domainClass, Object scopeToken) {
             return null;

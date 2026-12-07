@@ -366,11 +366,11 @@ public final class ExpressionSqlCompiler {
                 .setTraverseSqlExpressible(true)
                 .setFilterPersistentTerms(false);
         if (!(dqlStatement instanceof Select)) {
-            // A write. Left at 0 until 2026-12-07, on the argument that it carries parameters in a clause
-            // this did not read - the values it sets - so a maximum computed for one would be too low. Too
-            // low is what 0 was: `update Document set ref=?r where id=$1` emitted $1 for both. So the clause
-            // is read: EVERY clause of a write that can hold an expression is its set clause and the three
-            // DqlStatement itself collects (where, order by, limit).
+            // A write. It carries parameters in a clause DqlStatement.collect does not read - the values it
+            // sets - so that clause is read here as well: EVERY clause of a write that can hold an expression
+            // is its set clause and the three DqlStatement itself collects (where, order by, limit). A count
+            // that is too low is `update Document set ref=?r where id=$1` emitting $1 for both.
+            // (History: H-09.)
             ExpressionArray<?> setClause = dqlStatement instanceof Update ? ((Update<?>) dqlStatement).getSetClause()
                     : dqlStatement instanceof Insert ? ((Insert<?>) dqlStatement).getSetClause()
                     : null;

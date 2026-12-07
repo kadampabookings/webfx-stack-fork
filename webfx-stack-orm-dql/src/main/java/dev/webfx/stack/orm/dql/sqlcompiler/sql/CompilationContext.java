@@ -12,14 +12,11 @@ import java.util.Set;
  * to the statement lives here, once, and what belongs to a select (its tables, joins, clauses) lives on its
  * build.
  *
- * <p><b>Why an object passed along, and not a thread-local or a field on the root build</b> - which is what
- * this was until 2026-12-07. The scope token and the parameter list were thread-locals, opened and closed
- * around each entry point, and joined by any root build that found one open; the rest sat on the root build
- * and was reached through the parent chain, which a CTE body or a lateral does not have. Each arrangement
- * needed its own rule for "which builds are one statement", and each rule had been wrong at least once: a
- * list of names per root, a lateral whose names were dropped, a write that opened no list at all. Here the
- * rule is one line - a build has the context it was created with - and a build created without one cannot
- * compile.
+ * <p><b>Why an object passed along, and not a thread-local or a field on the root build.</b> Either of those
+ * needs a rule of its own for "which builds are one statement". A thread-local has to be opened, closed and
+ * joined around each entry point; state on the root build is reached through the parent chain, which a CTE
+ * body or a lateral subquery does not have. Here the rule is one line - a build has the context it was
+ * created with - and a build created without one cannot compile. (History: H-08.)
  *
  * <p><b>Adding statement-wide state</b>: put it here. If you are about to add a field to SqlBuild and read
  * it through the parent chain, or a static to remember something between two calls, it belongs here.
@@ -41,10 +38,10 @@ public final class CompilationContext {
     private final ParameterAllocator parameters;
     /**
      * Every alias the statement's author WROTE, anywhere in it. A generated alias ({@code t1}, {@code j2})
-     * avoids all of them - see SqlBuild.generateAlias. Statement-wide since this class exists (2026-12-07),
-     * which is the one thing that changed the SQL emitted: it was kept per root build before, so a lateral
-     * subquery numbered its table {@code t1} under an outer {@code Document t1} and shadowed it. A generated
-     * alias now skips a name written in ANOTHER root of the statement too (a CTE body, a union branch).
+     * avoids all of them - see SqlBuild.generateAlias. Statement-wide, not per root build: a lateral subquery
+     * must not number its table {@code t1} under an outer {@code Document t1} and shadow it, and a generated
+     * alias skips a name written in ANOTHER root of the statement too (a CTE body, a union branch).
+     * (History: H-08.)
      */
     private final Set<String> userAliases = new HashSet<>();
     /** Non-null exactly while a scope condition is being compiled: the row it filters. */
@@ -114,10 +111,10 @@ public final class CompilationContext {
      * right with no parent build - a full-select lateral subquery. Returns what to hand back to
      * {@link #exitScopeCondition}, in a finally.
      *
-     * <p>Such a select is scoped and tier-checked like any other, and {@code this} is refused in it. That is
-     * what it got when this state was kept per root build, and it is kept on purpose: with no parent, the
-     * lateral numbers its tables from {@code t1} again, so a {@code this} inside it that emitted the scoped
-     * row's alias could name the lateral's own table instead ({@code where t1.person_id=t1.id}).
+     * <p>Such a select is scoped and tier-checked like any other, and {@code this} is refused in it - on
+     * purpose: with no parent, the lateral numbers its tables from {@code t1} again, so a {@code this} inside
+     * it that emitted the scoped row's alias could name the lateral's own table instead
+     * ({@code where t1.person_id=t1.id}).
      */
     public ScopeRow suspendScopeCondition() {
         ScopeRow previous = scopeRow;

@@ -19,10 +19,8 @@ import java.util.List;
  *
  * <p><b>One allocator per statement</b>, reached by every build the statement is compiled from through its
  * {@link CompilationContext} - the main select, its subqueries, CTE bodies, union branches, lateral
- * subqueries. This is the one place a slot is handed out. Each of the defects this class replaces was two
- * counters where there should have been one: a list of names per root build (a CTE body and the main select
- * both emitting {@code $1} for different caller terms, 2026-12-06), a count of {@code ?} per root, names
- * numbered from 1 in a write that also used {@code $1}.
+ * subqueries. This is the one place a slot is handed out: two counters over the same slots is two values
+ * bound to one {@code $n}. (History: H-09.)
  *
  * @author Bruno Salmon
  */
@@ -30,8 +28,8 @@ public final class ParameterAllocator {
 
     /**
      * Said when one statement holds both an unnamed {@code ?} and a named parameter (or a server term, which
-     * is bound as one). The two were numbered by separate counters over the same slots, so
-     * {@code event=? and ref=?r} emitted {@code $1} for both and one value was bound in place of the other.
+     * is bound as one). Numbered by separate counters over the same slots,
+     * {@code event=? and ref=?r} would emit {@code $1} for both and one value be bound in place of the other.
      * Refused rather than renumbered: where the names go depends on how many {@code ?} the statement holds,
      * which is only known once all of it is compiled, and {@code ?} is deprecated in favour of {@code $n} -
      * which does mix with names, and is numbered ahead of them.
@@ -96,9 +94,7 @@ public final class ParameterAllocator {
     /**
      * No slot handed to a name or to an unnamed {@code ?} may be one a {@code $n} uses. It holds whenever the
      * positional count is right, so this never fires on a correct compiler - it is what turns "the walk for $n
-     * missed a place a parameter can sit" from two values in one slot into a refusal. Four such places were
-     * found on 2026-12-07 (inside a function call, under an {@code as}, in an aggregate's order by, in a
-     * lateral nested in a subquery), where {@code lower(ref)=lower($1) and ref=?r} emitted $1 twice.
+     * missed a place a parameter can sit" from two values in one slot into a refusal. (History: H-09.)
      */
     private void refuseSlotCollision() {
         if (maxPositionalEmitted > positionalCount && (!names.isEmpty() || anonymousCount > 0))
