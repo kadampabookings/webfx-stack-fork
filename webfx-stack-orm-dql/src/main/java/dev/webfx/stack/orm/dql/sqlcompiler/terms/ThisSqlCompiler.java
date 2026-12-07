@@ -1,5 +1,6 @@
 package dev.webfx.stack.orm.dql.sqlcompiler.terms;
 
+import dev.webfx.stack.orm.dql.sqlcompiler.sql.CompilationContext;
 import dev.webfx.stack.orm.expression.terms.This;
 
 /**
@@ -32,14 +33,15 @@ public final class ThisSqlCompiler extends AbstractTermSqlCompiler<This> {
 
     @Override
     public void compileExpressionToSql(This e, Options o) {
-        Object scopeRowClass = o.build.getScopeRowDomainClass();
-        String scopeRowAlias = o.build.getScopeRowAlias();
+        CompilationContext.ScopeRow scopeRow = o.build.getContext().getScopeRow();
+        Object scopeRowClass = scopeRow == null ? null : scopeRow.getDomainClass();
+        String scopeRowAlias = scopeRow == null ? null : scopeRow.getSqlAlias();
         if (scopeRowClass == null || scopeRowAlias == null)
             throw new IllegalArgumentException("'this' means the row a data scope condition is filtering,"
                 + " so it is only compilable inside such a condition - there is no row for it to stand for here");
-        // fieldId null and generateQueryMapping false: a correlation term names no field of the result, and
-        // addColumnInClause only builds a mapping for the SELECT clause anyway. isBoolean false: a primary key.
-        o.build.addColumnInClause(scopeRowAlias, o.modelReader.getDomainClassPrimaryKeySqlColumnName(scopeRowClass),
-            null, null, o.clause, o.separator, o.grouped, false, false);
+        // The scoped row's alias is a SQL alias, so it is emitted as it stands rather than resolved again as
+        // a logical alias from this build - see SqlBuild.addSqlAliasColumnInClause for what that would allow.
+        o.build.addSqlAliasColumnInClause(scopeRowAlias, o.modelReader.getDomainClassPrimaryKeySqlColumnName(scopeRowClass),
+            o.clause, o.separator, o.grouped);
     }
 }

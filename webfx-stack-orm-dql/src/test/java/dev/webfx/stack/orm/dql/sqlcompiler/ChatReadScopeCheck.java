@@ -23,7 +23,7 @@ import dev.webfx.platform.service.SingleServiceProvider;
  * (every {@code system} message and most notes), so a rule testing it would blank every status event in every
  * thread for everybody. A reaction is a hop further still. The member is therefore one join away for
  * {@code ChatMessage} and two for {@code ChatMessageReaction} — and a scope condition that navigates is
- * refused by name in {@code SqlBuild.compileJoinScopePredicate}.
+ * refused by name in {@code SqlBuild.compileScopeCondition}.
  *
  * <p>The way out is the one the front-office ownership rule already uses: move the hop INSIDE a subquery, so
  * the scoped row contributes one local column and the subquery's table goes in its own {@code FROM} as
@@ -107,7 +107,7 @@ public class ChatReadScopeCheck {
             + " and (m.conversation_id in (select tt1.id from conversation as tt1 where tt1.viewer_person_id=$3))");
 
         // THE ONE THAT DECIDED IT: the scoped entity reached as a JOINED table, which is where
-        // compileJoinScopePredicate refuses a navigating condition. The subquery arm survives it.
+        // compileScopeCondition refuses a navigating condition. The subquery arm survives it.
         check("ChatMessage reached by a join takes its subquery rule into the ON clause",
               "select id from ChatMessageReaction r where message.conversation=$1",
               "select r.id, r.id from chat_message_reaction as r"
@@ -192,7 +192,7 @@ public class ChatReadScopeCheck {
         // ── THE BOUNDARY. Delete a subquery above, write the dot path it replaces, and this is the
         // refusal that comes back. It is also the case that found the hole it now covers.
         //
-        // Until SqlBuild was fixed this did NOT refuse. compileJoinScopePredicate tested a re-entrancy flag
+        // Until SqlBuild was fixed this did NOT refuse. compileScopeCondition tested a re-entrancy flag
         // that could not fire — the flag was set together with compilingScopeCondition, and the method's
         // FIRST line returns null whenever that is set, so the nested registration left before the flag was
         // read and the throw was unreachable. What came out instead was an ON clause referencing an alias
@@ -269,8 +269,8 @@ public class ChatReadScopeCheck {
 
     private static SqlCompiled compile(String dql) {
         DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-        return ExpressionSqlCompiler.compileForScope(
-            statement, 5, PostgresSyntax.get(), false, false, false, compilerModel());
+        return ExpressionSqlCompiler.compileRead(
+                statement, 5, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
     }
 
     /**

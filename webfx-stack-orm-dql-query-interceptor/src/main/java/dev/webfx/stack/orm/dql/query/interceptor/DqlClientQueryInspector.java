@@ -11,12 +11,11 @@ import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.orm.datasourcemodel.service.DataSourceModelService;
 import dev.webfx.stack.orm.domainmodel.DataSourceModel;
 import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
+import dev.webfx.stack.orm.dql.sqlcompiler.ReadMode;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.DbmsSqlSyntax;
 import dev.webfx.stack.orm.expression.terms.DqlStatement;
 import dev.webfx.stack.orm.expression.terms.Select;
-import dev.webfx.stack.orm.expression.terms.Union;
-import dev.webfx.stack.orm.expression.terms.WithSelect;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -183,7 +182,7 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
             // statement in that state contributes an invisible zero to the count that decides whether the
             // enforced rule can come back, which is the one number this must not quietly get wrong.
             watchCapabilityColumns(DataSourceModelService.getDataSourceModel(argument.getDataSourceId()),
-                                   argument.getStatement(), !argument.isHasDqlRuntime());
+                                   argument.getStatement(), !argument.isHasDqlRuntime(), ClientReadDenyList.isStaffCaller());
         } catch (Throwable ignored) {
         }
     }
@@ -204,11 +203,12 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
      * 24 µs for a typical booking read, 33 µs for the orders union — against a millisecond-scale round trip to
      * the database. When nothing is watched it is one volatile read.
      */
-    private void watchCapabilityColumns(DataSourceModel dataSourceModel, String statement, boolean compileExpressions) {
+    private void watchCapabilityColumns(DataSourceModel dataSourceModel, String statement, boolean compileExpressions,
+                                        boolean staffCaller) {
         if (ClientReadDenyList.hasNoObservedColumns() || dataSourceModel == null)
             return;
         DenyingCompilerDomainModelReader watcher =
-            new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), true);
+            new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), true, staffCaller);
         DqlStatement<?> parsed;
         try {
             parsed = compile(dataSourceModel, statement, compileExpressions, watcher);
@@ -244,14 +244,18 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
             return ClientQueryGuard.UNCHECKABLE_REFUSED;
         String statement = argument.getStatement();
         boolean compileExpressions = !argument.isHasDqlRuntime();
-        String key = ClientReadDenyList.version() + "|" + compileExpressions + "|" + statement;
+        // Asked HERE, on the endpoint thread, while the caller is still on it. And part of the cache key: a
+        // statement a back office may run is not thereby one a member may, once a column is staff-only, so a
+        // verdict cached by text alone would hand the back office's "allowed" to the next member who sent it.
+        boolean staffCaller = ClientReadDenyList.isStaffCaller();
+        String key = ClientReadDenyList.version() + "|" + compileExpressions + "|" + staffCaller + "|" + statement;
         synchronized (allowed) {
             if (allowed.containsKey(key))
                 return null;
         }
         DataSourceModel dataSourceModel = DataSourceModelService.getDataSourceModel(dataSourceId);
         try {
-            compileForClient(dataSourceModel, statement, compileExpressions);
+            compileForClient(dataSourceModel, statement, compileExpressions, staffCaller);
         } catch (ClientReadDeniedException denied) {
             // Named here and nowhere else: the operator needs to know what was reached for, the client does not.
             Console.log("🛡 Client query reached " + denied.getMessage() + " — refused");
@@ -320,7 +324,14 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
     /** The dispatch DataSourceModel.compileSelectOrWithSelect performs, with the denying reader in place. */
     // Package-private so the check can drive the exact compilation the inspector uses, against a real domain model.
     static void compileForClient(DataSourceModel dataSourceModel, String statement, boolean compileExpressions) {
-        DenyingCompilerDomainModelReader reader = new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader());
+        compileForClient(dataSourceModel, statement, compileExpressions, false);
+    }
+
+    /** As above, for a caller who is or is not staff — which decides whether a staff-only column passes. */
+    static void compileForClient(DataSourceModel dataSourceModel, String statement, boolean compileExpressions,
+                                 boolean staffCaller) {
+        DenyingCompilerDomainModelReader reader =
+            new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), false, staffCaller);
         DqlStatement<?> parsed = compile(dataSourceModel, statement, compileExpressions, reader);
         // The reader has found a column that may be TESTED but not read. Whether the finding was legitimate is a
         // question about where in the statement it happened, which the reader cannot see and the walk can.
@@ -342,15 +353,11 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
                                    boolean compileExpressions, CompilerDomainModelReader reader) {
         DbmsSqlSyntax syntax = dataSourceModel.getDbmsSqlSyntax();
         DqlStatement<?> parsed = dataSourceModel.parseStatement(statement);
-        if (parsed instanceof WithSelect<?> withSelect)
-            ExpressionSqlCompiler.compileWithSelect(withSelect, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Union<?> union)
-            ExpressionSqlCompiler.compileUnion(union, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Select<?> select)
-            ExpressionSqlCompiler.compileSelect(select, syntax, true, true, compileExpressions, reader);
+        if (ExpressionSqlCompiler.isRead(parsed))
+            ExpressionSqlCompiler.compileRead(parsed, null, ReadMode.entities(compileExpressions), syntax, reader);
         else
-            // An insert, update or delete sent to the QUERY endpoint. The real path would fail casting it; this
-            // refuses it on purpose instead of relying on that.
+            // An insert, update or delete sent to the QUERY endpoint. compileRead refuses one too; this says so
+            // in the endpoint's own words, before the compiler is reached.
             throw new IllegalArgumentException("Only a select may be sent as a query");
         return parsed;
     }

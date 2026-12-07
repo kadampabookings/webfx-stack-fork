@@ -4,6 +4,7 @@ import dev.webfx.stack.db.query.ClientReadInspectionRegistry.ReadShape;
 import dev.webfx.stack.orm.domainmodel.DomainClass;
 import dev.webfx.stack.orm.domainmodel.DataSourceModel;
 import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
+import dev.webfx.stack.orm.dql.sqlcompiler.ReadMode;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.DbmsSqlSyntax;
 import dev.webfx.stack.orm.expression.Expression;
@@ -267,8 +268,8 @@ final class DqlClientReadShaper {
             for (Object[] cte : with.getCtes())
                 if (cte != null)
                     for (Object element : cte)
-                        if (element instanceof Select<?> s)
-                            collectConstructs(s, into);
+                        if (element instanceof Select<?> || element instanceof Union<?>) // a CTE body is either
+                            collectConstructs((DqlStatement<?>) element, into);
             collectConstructs(with.getMainSelect(), into);
             return;
         }
@@ -296,7 +297,7 @@ final class DqlClientReadShaper {
             return;
         into.add(expression.getClass().getSimpleName());
         if (expression instanceof SelectExpression<?> subquery) {
-            collectConstructs(subquery.getSelect(), into);
+            collectConstructs(subquery.getQuery(), into); // a select, or a union walked branch by branch
             return;
         }
         if (expression instanceof Call<?> call) {
@@ -341,12 +342,8 @@ final class DqlClientReadShaper {
         CompilerDomainModelReader reader =
             new CollectingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), tables);
         DbmsSqlSyntax syntax = dataSourceModel.getDbmsSqlSyntax();
-        if (parsed instanceof WithSelect<?> withSelect)
-            ExpressionSqlCompiler.compileWithSelect(withSelect, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Union<?> union)
-            ExpressionSqlCompiler.compileUnion(union, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Select<?> select)
-            ExpressionSqlCompiler.compileSelect(select, syntax, true, true, compileExpressions, reader);
+        if (ExpressionSqlCompiler.isRead(parsed))
+            ExpressionSqlCompiler.compileRead(parsed, null, ReadMode.entities(compileExpressions), syntax, reader);
     }
 
     private static String entityNameOf(DataSourceModel dataSourceModel, Select<?> select) {

@@ -3,6 +3,7 @@ package dev.webfx.stack.db.query;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Tables and columns a CLIENT's query may never touch, whatever it selects, filters or joins on.
@@ -25,7 +26,8 @@ import java.util.Set;
  *
  * <p><b>A later declaration may only make a column STRICTER. Anything that would loosen it throws at boot.</b>
  * The order of strictness is: a denied table, then a denied column, then a capability column (testable, never
- * readable), then a watch (reported, never refused), then nothing. Declaring a column at a stricter level
+ * readable), then a STAFF-ONLY column (readable by the back office, by no other client), then a watch (reported,
+ * never refused), then nothing. Declaring a column at a stricter level
  * supersedes whatever it held before, silently, because that is what the earlier declaration was leading to —
  * a watch exists precisely to become a deny. Declaring it at a looser level throws, because that is somebody
  * restoring a rule and leaving its replacement behind.
@@ -55,6 +57,12 @@ public final class ClientReadDenyList {
     private static volatile Set<String> observedCapabilityColumns = Collections.emptySet();
     /** "table.column", lower-cased — WATCHED flat, never refused and with no equality exception. See observeColumn. */
     private static volatile Set<String> observedColumns = Collections.emptySet();
+    /** "table.column", lower-cased — readable by staff, by no other client. See denyColumnOutsideStaff. */
+    private static volatile Set<String> staffOnlyColumns = Collections.emptySet();
+    /** "table.column", lower-cased — the staff-only rule WATCHED: reported when a non-staff client reads it. */
+    private static volatile Set<String> observedStaffOnlyColumns = Collections.emptySet();
+    /** Whether the caller on this thread is staff. Null until the application says: then nobody is. */
+    private static volatile BooleanSupplier staffCallerTest;
     /** Bumped on every change, so anything that caches a verdict can tell when it went stale. */
     private static volatile int version;
 
@@ -111,6 +119,8 @@ public final class ClientReadDenyList {
             capabilityColumns = Collections.unmodifiableSet(next);
             version++;
         }
+        // Testable-only by everyone is stricter than readable by staff, so it supersedes a staff-only entry.
+        dropStaffOnly(sqlTableName, sqlColumnName);
         // Enforcing SUPERSEDES watching, so the two sets cannot both hold a column whichever order they are
         // declared in. Watching what is already refused reports a read that never happened, and the watch's
         // whole purpose is a count somebody will act on. Silent rather than a throw in this direction, because
@@ -163,6 +173,23 @@ public final class ClientReadDenyList {
             observedColumns = Collections.unmodifiableSet(next);
             version++;
         }
+        if (observedStaffOnlyColumns.contains(key)) {
+            Set<String> next = new HashSet<>(observedStaffOnlyColumns);
+            next.remove(key);
+            observedStaffOnlyColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /** Removes a column's STAFF-ONLY entry, for a deny that is stricter: a column no client may read at all. */
+    private static void dropStaffOnly(String sqlTableName, String sqlColumnName) {
+        String key = normalise(sqlTableName) + "." + normalise(sqlColumnName);
+        if (staffOnlyColumns.contains(key)) {
+            Set<String> next = new HashSet<>(staffOnlyColumns);
+            next.remove(key);
+            staffOnlyColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
     }
 
     /**
@@ -184,6 +211,16 @@ public final class ClientReadDenyList {
         Set<String> flat = withoutPrefix(observedColumns, prefix);
         if (flat != observedColumns) {
             observedColumns = flat;
+            version++;
+        }
+        Set<String> staff = withoutPrefix(staffOnlyColumns, prefix);
+        if (staff != staffOnlyColumns) {
+            staffOnlyColumns = staff;
+            version++;
+        }
+        Set<String> watchedStaff = withoutPrefix(observedStaffOnlyColumns, prefix);
+        if (watchedStaff != observedStaffOnlyColumns) {
+            observedStaffOnlyColumns = watchedStaff;
             version++;
         }
     }
@@ -233,6 +270,7 @@ public final class ClientReadDenyList {
         if (isObservedColumn(sqlTableName, sqlColumnName))
             throw new IllegalStateException(
                 "A column cannot be watched both flat and as a capability token: " + sqlTableName);
+        refuseWatchBesideStaffRule(sqlTableName, sqlColumnName);
         Set<String> next = new HashSet<>(observedCapabilityColumns);
         if (next.add(normalise(sqlTableName) + "." + normalise(sqlColumnName))) {
             observedCapabilityColumns = Collections.unmodifiableSet(next);
@@ -248,7 +286,7 @@ public final class ClientReadDenyList {
 
     /** True when nothing is being watched, so the observation pass has nothing to look for and is skipped. */
     public static boolean hasNoObservedColumns() {
-        return observedCapabilityColumns.isEmpty() && observedColumns.isEmpty();
+        return observedCapabilityColumns.isEmpty() && observedColumns.isEmpty() && observedStaffOnlyColumns.isEmpty();
     }
 
     /**
@@ -283,6 +321,7 @@ public final class ClientReadDenyList {
         if (isObservedCapabilityColumn(sqlTableName, sqlColumnName))
             throw new IllegalStateException(
                 "A column cannot be watched both flat and as a capability token: " + sqlTableName);
+        refuseWatchBesideStaffRule(sqlTableName, sqlColumnName);
         Set<String> next = new HashSet<>(observedColumns);
         if (next.add(normalise(sqlTableName) + "." + normalise(sqlColumnName))) {
             observedColumns = Collections.unmodifiableSet(next);
@@ -311,6 +350,8 @@ public final class ClientReadDenyList {
         // was written, and guards only the opposite order, where a capability arriving after a deny throws.
         // Proven by probe before being fixed, and pinned by scripts/checks/client-read-guard.
         dropCapability(sqlTableName, sqlColumnName);
+        // And a STAFF-ONLY entry: denied to every client is stricter than denied to all but staff.
+        dropStaffOnly(sqlTableName, sqlColumnName);
         // Supersedes a watch on the same column rather than standing beside it. SILENT, not a throw, for
         // the reason denyColumnExceptEqualityMatch gives: a deny arriving after a watch is what the watch
         // was declared FOR. The watch's own instruction ("deny it INSTEAD of this line") is now enforced by
@@ -348,11 +389,106 @@ public final class ClientReadDenyList {
      * fail-closed refusal it exists to avoid.
      */
     public static boolean isEmpty() {
-        return deniedTables.isEmpty() && deniedColumns.isEmpty() && capabilityColumns.isEmpty();
+        return deniedTables.isEmpty() && deniedColumns.isEmpty() && capabilityColumns.isEmpty()
+               && staffOnlyColumns.isEmpty();
     }
 
     public static int version() {
         return version;
+    }
+
+    // ── Staff-only columns ─────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Tells this list who counts as staff: asked on the endpoint thread, while the caller is still on it.
+     *
+     * <p>Registered by the application because the framework has no notion of a back office, the reason
+     * {@code ClientScopeToken.Resolver} gives. <b>Until one is registered nobody is staff</b>, so a staff-only
+     * column is refused to every client: the direction that breaks a back-office screen rather than the one
+     * that hands a note to a member. A test that throws answers "not staff" for the same reason.
+     */
+    public static void registerStaffCallerTest(BooleanSupplier test) {
+        staffCallerTest = test;
+        version++;
+    }
+
+    /** Whether the client on this thread is staff — see {@link #registerStaffCallerTest}. */
+    public static boolean isStaffCaller() {
+        BooleanSupplier test = staffCallerTest;
+        if (test == null)
+            return false;
+        try {
+            return test.getAsBoolean();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /**
+     * A column the back office reads and no other client may: a member, a guest and a caller with no session
+     * are refused any statement that reaches it, however phrased, exactly as for {@link #denyColumn}.
+     *
+     * <h3>What this is for</h3>
+     *
+     * <p>Staff notes. A {@code comment} on a booking, a booking line or a payment is written by staff — or by a
+     * booker as a request that only staff read back — and free text is assumed to carry special-category data
+     * whatever its label. The front office has no screen that reads one, and a row rule does not help: the
+     * rule decides WHICH rows a member sees, and a member legitimately sees their own booking line, and their
+     * room-mate's, with its comment on it. Hiding the column is the rule that matches the data.
+     *
+     * <p>Not secret in the sense of the rest of this class — disclosing a comment is a leak, not a way in — so
+     * it ranks below the capability rule: a stricter declaration on the same column supersedes this one, and
+     * this one supersedes a watch. Declaring it on a column already denied to every client throws, because
+     * that would be somebody loosening a deny.
+     */
+    public static synchronized void denyColumnOutsideStaff(String sqlTableName, String sqlColumnName) {
+        if (isColumnDenied(sqlTableName, sqlColumnName))
+            throw new IllegalStateException(
+                "A column already denied to every client cannot be opened to staff here: " + sqlTableName);
+        Set<String> next = new HashSet<>(staffOnlyColumns);
+        if (next.add(normalise(sqlTableName) + "." + normalise(sqlColumnName))) {
+            staffOnlyColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+        dropObserved(sqlTableName, sqlColumnName);
+    }
+
+    /** Whether this column is readable by staff only. */
+    public static boolean isStaffOnlyColumn(String sqlTableName, String sqlColumnName) {
+        return sqlTableName != null && sqlColumnName != null
+               && staffOnlyColumns.contains(normalise(sqlTableName) + "." + normalise(sqlColumnName));
+    }
+
+    /**
+     * The staff-only rule WATCHED: a non-staff client that reads this column is reported and served. How the
+     * deny is decided for a column some screen might still read — see {@link #observeColumn}.
+     */
+    public static synchronized void observeColumnOutsideStaff(String sqlTableName, String sqlColumnName) {
+        if (isColumnDenied(sqlTableName, sqlColumnName) || isStaffOnlyColumn(sqlTableName, sqlColumnName))
+            throw new IllegalStateException(
+                "A column already denied to clients cannot also be merely observed: " + sqlTableName);
+        if (isObservedColumn(sqlTableName, sqlColumnName) || isObservedCapabilityColumn(sqlTableName, sqlColumnName))
+            throw new IllegalStateException("A column cannot be watched under two rules: " + sqlTableName);
+        Set<String> next = new HashSet<>(observedStaffOnlyColumns);
+        if (next.add(normalise(sqlTableName) + "." + normalise(sqlColumnName))) {
+            observedStaffOnlyColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /** Whether the staff-only rule is WATCHED on this column. */
+    public static boolean isObservedStaffOnlyColumn(String sqlTableName, String sqlColumnName) {
+        return sqlTableName != null && sqlColumnName != null
+               && observedStaffOnlyColumns.contains(normalise(sqlTableName) + "." + normalise(sqlColumnName));
+    }
+
+    /** A watch is looser than the staff-only rule, so declaring one beside it is somebody loosening it. */
+    private static void refuseWatchBesideStaffRule(String sqlTableName, String sqlColumnName) {
+        if (isStaffOnlyColumn(sqlTableName, sqlColumnName))
+            throw new IllegalStateException(
+                "A column already denied to clients cannot also be merely observed: " + sqlTableName);
+        if (isObservedStaffOnlyColumn(sqlTableName, sqlColumnName))
+            throw new IllegalStateException("A column cannot be watched under two rules: " + sqlTableName);
     }
 
     /**

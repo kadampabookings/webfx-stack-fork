@@ -10,7 +10,7 @@ import java.util.List;
  */
 public final class WithSelect<T> extends DqlStatement<T> {
 
-    /** Each entry is {alias (String), cteSelect (Select), materialized (Boolean)} */
+    /** Each entry is {alias (String), body (a Select or a Union), materialized (Boolean)} */
     private final List<Object[]> ctes;
     private final Select<T> mainSelect;
 
@@ -38,7 +38,7 @@ public final class WithSelect<T> extends DqlStatement<T> {
         for (Object[] cte : ctes) {
             if (!first) sb.append(", ");
             sb.append(cte[0]).append(Boolean.TRUE.equals(cte[2]) ? " as materialized (" : " as (");
-            ((Select<?>) cte[1]).toString(sb);
+            ((DqlStatement<?>) cte[1]).toString(sb);
             sb.append(')');
             first = false;
         }

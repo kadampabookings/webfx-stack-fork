@@ -26,9 +26,14 @@ public abstract class DqlStatementBuilder<S extends DqlStatement> implements Ref
     public S build() {
         propagateDomainClasses();
         ThreadLocalReferenceResolver.pushReferenceResolver(this);
-        S dqlOrder = buildDqlOrder();
-        ThreadLocalReferenceResolver.popReferenceResolver();
-        return dqlOrder;
+        // Popped in a finally: the stack belongs to the thread, not to this parse, so a statement that
+        // fails to build would otherwise leave its builder there for good - and every later statement
+        // on that thread would resolve the names it does not know against it instead of being refused
+        try {
+            return buildDqlOrder();
+        } finally {
+            ThreadLocalReferenceResolver.popReferenceResolver();
+        }
     }
 
     protected void propagateDomainClasses() {

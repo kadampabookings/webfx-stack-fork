@@ -1,5 +1,6 @@
 package dev.webfx.stack.orm.dql.sqlcompiler.terms;
 
+import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
 import dev.webfx.stack.orm.expression.terms.Exists;
 import dev.webfx.stack.orm.expression.terms.SelectExpression;
 
@@ -18,7 +19,7 @@ public final class SelectExpressionSqlCompiler extends AbstractTermSqlCompiler<S
         if (e instanceof Exists)
             leftBracket = "exists(";
         StringBuilder clauseBuilder = o.build.prepareAppend(o).append(leftBracket);
-        compileSelect(e.getSelect(), o.changeReadForeignFields(false));
+        ExpressionSqlCompiler.buildSubquery(e.getQuery(), o.changeReadForeignFields(false));
         clauseBuilder.append(')');
     }
 }

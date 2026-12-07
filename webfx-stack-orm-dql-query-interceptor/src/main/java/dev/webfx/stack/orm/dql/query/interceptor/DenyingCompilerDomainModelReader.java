@@ -67,14 +67,25 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
      * it. Every entry here is a read, full stop, and the inspector reports them without consulting the walk.
      */
     private final Set<String> flatWatchedColumnsReached = new LinkedHashSet<>();
+    /**
+     * Whether the caller is staff, decided ONCE, by whoever builds this reader on the endpoint thread
+     * ({@link ClientReadDenyList#isStaffCaller}). A staff caller passes a staff-only column; nobody else does.
+     * A field and not a lookup per column, because this reader has no business knowing about threads.
+     */
+    private final boolean staffCaller;
 
     DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate) {
-        this(delegate, false);
+        this(delegate, false, false);
     }
 
     DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate, boolean watchOnly) {
+        this(delegate, watchOnly, false);
+    }
+
+    DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate, boolean watchOnly, boolean staffCaller) {
         this.delegate = delegate;
         this.watchOnly = watchOnly;
+        this.staffCaller = staffCaller;
     }
 
     /** Flat-watched columns reached, each once. Every one is a read; there is nothing to reconcile. */
@@ -106,12 +117,12 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
             if (ClientReadDenyList.isObservedCapabilityColumn(table, column)) {
                 capabilityColumnHits++;
                 watchedColumnsReached.add(table + "." + column);
-            } else if (ClientReadDenyList.isObservedColumn(table, column)) {
+            } else if (ClientReadDenyList.isObservedColumn(table, column) || watchedOutsideStaff(table, column)) {
                 flatWatchedColumnsReached.add(table + "." + column);
             }
             return column;
         }
-        if (ClientReadDenyList.isColumnDenied(table, column))
+        if (ClientReadDenyList.isColumnDenied(table, column) || deniedOutsideStaff(table, column))
             throw new ClientReadDeniedException(table, column);
         return column;
     }
@@ -126,7 +137,7 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
             if (ClientReadDenyList.isObservedCapabilityColumn(table, column)) {
                 capabilityColumnHits++;
                 watchedColumnsReached.add(table + "." + column);
-            } else if (ClientReadDenyList.isObservedColumn(table, column)) {
+            } else if (ClientReadDenyList.isObservedColumn(table, column) || watchedOutsideStaff(table, column)) {
                 flatWatchedColumnsReached.add(table + "." + column);
             }
             return column;
@@ -137,9 +148,26 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
             capabilityColumnHits++;
             return column;
         }
-        if (ClientReadDenyList.isColumnDenied(table, column))
+        if (ClientReadDenyList.isColumnDenied(table, column) || deniedOutsideStaff(table, column))
             throw new ClientReadDeniedException(table, column);
         return column;
+    }
+
+    /**
+     * A staff-only column reached by a caller who is not staff. Checked in the same two methods as every other
+     * column rule, so a dot path, a fields group, a field defined as an expression and a foreign key's default
+     * fields all meet it — the property the class comment claims, and the reason this is not a statement walk.
+     */
+    private boolean deniedOutsideStaff(String table, String column) {
+        return !staffCaller && ClientReadDenyList.isStaffOnlyColumn(table, column);
+    }
+
+    /**
+     * The same, WATCHED. Counted with the flat watches: every appearance is a read, with no equality exception
+     * to reconcile — a comment has no legitimate test from a member any more than an API key does.
+     */
+    private boolean watchedOutsideStaff(String table, String column) {
+        return !staffCaller && ClientReadDenyList.isObservedStaffOnlyColumn(table, column);
     }
 
     /**

@@ -154,13 +154,14 @@ final class CapabilityColumnWalk {
             for (Object[] cte : with.getCtes()) {
                 if (cte == null || cte.length < 2)
                     return unreadable(sanctioned);
-                // A CTE's body is a select like any other, and its rows reach the result through the main one.
-                for (Object element : cte)
-                    if (element instanceof Select<?> cteSelect) {
-                        String refusal = select(cteSelect, sanctioned);
-                        if (refusal != null)
-                            return refusal;
-                    }
+                // A CTE's body is a select like any other - or a union of them - and its rows reach the result
+                // through the main one. A body that is neither is one this cannot read, and says so: skipping
+                // it would pass whatever it holds.
+                if (!(cte[1] instanceof Select<?> || cte[1] instanceof Union<?>))
+                    return unreadable(sanctioned);
+                String refusal = statement((DqlStatement<?>) cte[1], sanctioned);
+                if (refusal != null)
+                    return refusal;
             }
             return select(with.getMainSelect(), sanctioned);
         }
@@ -256,8 +257,12 @@ final class CapabilityColumnWalk {
                 }
             return null;
         }
-        if (expression instanceof SelectExpression<?> subquery) // `in (select …)`, `exists(select …)`
-            return select(subquery.getSelect(), sanctioned);
+        if (expression instanceof SelectExpression<?> subquery) { // `in (select …)`, `exists(select …)`
+            // A select or a union of selects, every branch of which is walked. statement() would also read a
+            // WITH, which no subquery is: that is refused here rather than left to it.
+            DqlStatement<?> query = subquery.getQuery();
+            return query instanceof Select<?> || query instanceof Union<?> ? statement(query, sanctioned) : unreadable(sanctioned);
+        }
         return unreadable(sanctioned);
     }
 

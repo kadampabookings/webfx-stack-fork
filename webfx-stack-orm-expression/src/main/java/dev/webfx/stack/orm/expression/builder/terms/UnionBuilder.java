@@ -30,6 +30,18 @@ public final class UnionBuilder {
         unionBuilders.add(new Object[]{unionAll, branchBuilder});
     }
 
+    /** The builder of the first branch: the one whose class and select list stand for the union's. */
+    public SelectBuilder getFirstSelectBuilder() {
+        return firstSelectBuilder;
+    }
+
+    /** For a union read as a value (a subquery operand): no branch adds an id column to what it selects. */
+    public void excludeIdColumn() {
+        firstSelectBuilder.includeIdColumn = false;
+        for (Object[] entry : unionBuilders)
+            ((SelectBuilder) entry[1]).includeIdColumn = false;
+    }
+
     public Union<?> build() {
         Select<?> firstSelect = firstSelectBuilder.build();
         List<Object[]> unions = new ArrayList<>(unionBuilders.size());

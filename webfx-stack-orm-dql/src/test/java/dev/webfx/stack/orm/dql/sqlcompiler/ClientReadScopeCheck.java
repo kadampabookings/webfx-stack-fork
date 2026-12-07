@@ -78,6 +78,37 @@ public class ClientReadScopeCheck {
               "select id from DocumentLine dl where document in (select id from Document d where event=$1)", 5,
               "select dl.id, dl.id from document_line as dl where dl.document in (select d.id from document as d where (d.event=$1) and (d.organization=5))");
 
+        // A UNION as the subquery: every branch is a Document read and every branch gets the condition. A
+        // branch left out would be the caller's way round it - `in (select <mine> union select <anyone's>)`.
+        check("every branch of a union subquery is scoped",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.event=$2) and (d.organization=5)))");
+        check("a branch with no where of its own is scoped too (union all)",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union all select id from Document d)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union all (select d.id from document as d where (d.organization=5)))");
+        check("and so are the branches of a union inside exists(...)",
+              "select id from DocumentLine dl where exists(select id from Document d where event=$1 union select id from Document d where ref=$2)", 5,
+              "select dl.id, dl.id from document_line as dl where exists((select d.id, d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id, d.id from document as d where (d.\"ref\"=$2) and (d.organization=5)))");
+        check("every branch of a union CTE body is scoped",
+              "with c as (select id from Document d where event=$1 union select id from Document d where ref=$2) select id from DocumentLine dl where document=$3", 5,
+              "with \"cte:c\" as ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.\"ref\"=$2) and (d.organization=5))) select dl.id, dl.id from document_line as dl where dl.document=$3");
+        check("with no token a union subquery is the union of what its branches always compiled to",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2)", null,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where d.event=$1) union (select d.id from document as d where d.event=$2))");
+        check("a union subquery's own order by is the union's, by output column",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2 order by id)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.event=$2) and (d.organization=5)) order by 1)");
+        // A subquery operand's SQL does not carry its 'as' names, so a key naming one is emitted by position.
+        check("and may name an alias of the first branch",
+              "select id from DocumentLine dl where document in (select id, ref as r from Document d where event=$1 union select id, ref as r from Document d where event=$2 order by r desc)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id, d.\"ref\" from document as d where (d.event=$1) and (d.organization=5)) union (select d.id, d.\"ref\" from document as d where (d.event=$2) and (d.organization=5)) order by 2 desc)");
+        checkRefused("a key that is no column of the union is refused, as at the top level",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2 order by ref)", 5);
+        checkStatementParseRefused("the branches of a nested union must select the same class, as at the top level",
+              "select id from DocumentLine dl where document in (select id from Document union select id from Person)");
+        checkStatementParseRefused("and so must the branches of a union CTE body",
+              "with c as (select id from Document union select id from Person) select id from DocumentLine");
+
         // And an entity the provider does not scope is left exactly as it was.
         check("an unscoped entity is untouched", "select id from DocumentLine dl where document=$1", 5,
               "select dl.id, dl.id from document_line as dl where dl.document=$1");
@@ -169,7 +200,7 @@ public class ClientReadScopeCheck {
         // defines that, in accountCanAccessPersonOrders, whose body is
         // `p?.frontendAccount=a or p?.accountPerson?.frontendAccount=a` - but not in a form that can be
         // injected: the second arm is a two-hop PATH, a path registers a join, and that is what
-        // compileJoinScopePredicate refuses by name. Re-expressed here with the hop moved inside a
+        // compileScopeCondition refuses by name. Re-expressed here with the hop moved inside a
         // subquery, so both arms read a local column of the scoped row and neither navigates.
         //
         // `in (select ...)` rather than `exists(...)`: the subquery is UNCORRELATED - which people an
@@ -186,7 +217,7 @@ public class ClientReadScopeCheck {
 
         // THE JOIN POINT: it parenthesises what it injects (SqlBuild emits " and (" + scopePredicate + ")"),
         // so the two arms stay one term inside the ON clause. The subquery arm registers nothing on the outer
-        // build - its table goes in its own FROM as tt1 - so compileJoinScopePredicate does not refuse it.
+        // build - its table goes in its own FROM as tt1 - so compileScopeCondition does not refuse it.
         check("the ownership rule, subquery arm and all, survives a table reached by a join",
               "select id from Document d where person.email=$1", 5,
               "select d.id, d.id from document as d join person j2 on j2.id=d.person_id"
@@ -196,7 +227,7 @@ public class ClientReadScopeCheck {
 
         // THE ROOT POINT DOES NOT, AND THIS CHECK FAILS UNTIL IT DOES. It appends the condition with the
         // separator " and " and nothing else (ExpressionSqlCompiler, the compileExpression call after
-        // setScopeRow), so a rule with a top-level `or` is mis-grouped: `where <caller's filter> and A or B`
+        // CompilationContext.enterScopeCondition), so a rule with a top-level `or` is mis-grouped: `where <caller's filter> and A or B`
         // is read by SQL as `(<caller's filter> and A) or B`, and every row satisfying B comes back whether
         // or not it satisfied the caller. Not a disclosure for THIS rule - both arms are ownership - but the
         // caller's own query silently stops meaning what it says, and on the back-office document rule
@@ -269,6 +300,115 @@ public class ClientReadScopeCheck {
         checkRefused("'this' outside a scope condition is refused",
               "select id from Person p where id=this", 5);
 
+        // ALIASES THE CALLER CHOOSES. The caller writes the statement, so the caller names its rows - and SQL
+        // resolves a name to the innermost select declaring it. A scope condition correlates its subquery
+        // to the row it filters by emitting that row's alias INSIDE the subquery, so an alias of the
+        // subquery's own with the same spelling takes the reference: the correlation then compares the
+        // subquery's row with itself and no longer depends on the row being scoped. Until 2026-12-07 the
+        // subquery's generated alias came from its depth alone (tt1), so the caller only had to write it.
+        // Measured on the compiler before the fix: `... tt1.person_id=tt1.id`.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+
+        check("a caller alias spelled like a generated one does not capture 'this'",
+              "select id from Person tt1 where email=$1", 5,
+              "select tt1.id, tt1.id from person as tt1 where (tt1.email=$1) and (exists(select tt2.id from document as tt2 where tt2.event=5 and tt2.person_id=tt1.id))");
+
+        check("nor when the scoped row is reached by a join from that alias",
+              "select id from Document tt1 where person.email=$1", 5,
+              "select tt1.id, tt1.id from document as tt1 join person j2 on j2.id=tt1.person_id and (exists(select tt2.id from document as tt2 where tt2.event=5 and tt2.person_id=j2.id)) where j2.email=$1");
+
+        // The same capture from the other side: a RULE that names its own alias, against a caller who
+        // happens to use that name for the scoped row - which no caller has to be hostile to do, `p` for a
+        // person being what everybody writes. The rule's alias is emitted under a generated one instead.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document p where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+
+        check("a rule's own alias gives way to the caller's alias for the scoped row",
+              "select id from Person p where email=$1", 5,
+              "select p.id, p.id from person as p where (p.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=5 and tt1.person_id=p.id))");
+
+        check("and is emitted as written when nothing else has that name",
+              "select id from Person q where email=$1", 5,
+              "select q.id, q.id from person as q where (q.email=$1) and (exists(select p.id from document as p where p.event=5 and p.person_id=q.id))");
+
+        // And two that are not about scope at all. "Is a join" used to be "the alias starts with j", so a
+        // caller's own alias beginning with j was left out of the FROM clause altogether; and a caller alias
+        // spelled like the next join alias was overwritten by it.
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+        check("a caller alias beginning with j is still a table of the FROM clause",
+              "select id from Person joe where email=$1", null,
+              "select joe.id, joe.id from person as joe where joe.email=$1");
+
+        check("a caller alias spelled like a join alias is not reused for a join",
+              "select id from Document j2 where person.email=$1", null,
+              "select j2.id, j2.id from document as j2 join person j3 on j3.id=j2.person_id where j3.email=$1");
+
+        // AN ALIAS WRITTEN ON A DOT PATH. `d.[person as d]` named the person join `d`, the select's own alias,
+        // and every column emitted for the document row from then on went to the person row - including the
+        // scope condition, which is compiled after the caller's where. Measured before the fix: a rule
+        // scoping Document by organization came out as `(j3.organization=5)`, a test on the PERSON.
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Document".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("organization=" + scopeToken, domainClass, model())
+                : null);
+        checkRefused("a dot-path alias cannot take the name of the select's own alias",
+              "select id from Document d where d.[person as d].email=$1", 5);
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
+        // A LATERAL SUBQUERY HAS NO PARENT BUILD, so nothing it shares with the rest of its statement comes
+        // through the parent chain: it comes through the statement's CompilationContext (2026-12-07).
+        // The aliases the statement's author wrote are one of those things. Kept per root build before, so
+        // the lateral below numbered its own table t1 under the outer t1 and shadowed it.
+        check("a lateral's generated alias avoids an alias written outside it",
+              "select id from Document t1, lateral (select count(id) as n from Document where event=$1) x where organization=$2", null,
+              "select t1.id, t1.id from document as t1 cross join lateral (select count(t2.id) as n from document as t2 where t2.event=$1) as x where t1.organization=$2");
+        // The scope condition being compiled is NOT one of them. A lateral inside a rule is scoped like any
+        // select, and 'this' is refused in it: it numbers its tables from t1 again, so a 'this' emitting the
+        // scoped row's alias t1 would name the lateral's own table (measured: `t1.person_id=t1.id`).
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("id in (select person from Document dd, lateral (select count(id) as n from Document where ref='a') x)", domainClass, model())
+                : ExpressionParser.parseExpression("organization=" + scopeToken, domainClass, model()));
+        check("a lateral inside a scope rule is itself scoped",
+              "select id from Person where email=$1", 5,
+              "select t1.id, t1.id from person as t1 where (t1.email=$1) and (t1.id in (select dd.person_id from document as dd cross join lateral (select count(t1.id) as n from document as t1 where (t1.\"ref\"='a') and (t1.organization=5)) as x))");
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("id in (select person from Document dd, lateral (select count(id) as n from Document where person=this) x)", domainClass, model())
+                : null);
+        checkRefused("and 'this' is refused in it, rather than naming the lateral's own table",
+              "select id from Person where email=$1", 5);
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
+        // THE GATE. Every table a statement reads is asked about in one place, SqlBuild.admitToFrom - tier
+        // check and scope condition both - and a build refuses to render SQL for a table that did not come
+        // through it. So a way into the FROM clause added later without a decision is an error, not a table
+        // read with no scope. Shown on a build whose root was never admitted.
+        try {
+            new dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlBuild(null, new dev.webfx.stack.orm.dql.sqlcompiler.sql.CompilationContext(null, 0),
+                "Document", null, dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlClause.SELECT, PostgresSyntax.get(), compilerModel()).toSql();
+            fail++;
+            System.out.println("  FAIL a table that was not admitted is not rendered - it compiled");
+        } catch (IllegalStateException e) {
+            if (e.getMessage().contains("was not admitted")) {
+                pass++;
+                System.out.println("  ok   a table that was not admitted is not rendered");
+            } else {
+                fail++;
+                System.out.println("  FAIL a table that was not admitted is not rendered — " + e);
+            }
+        }
+
+        // compileRead is the entry point every scoped read goes through. A write handed to it used to fail on a
+        // cast; it is refused by name, so that "it happened not to compile" is never what stops one.
+        checkRefused("a write is not compiled as a read", "update Document set ref=1 where id=1", 5);
+        checkRefused("a delete is not compiled as a read", "delete Document where id=1", 5);
+
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");
         if (fail > 0)
             throw new AssertionError(fail + " scope injection checks failed");
@@ -312,6 +452,22 @@ public class ClientReadScopeCheck {
         }
     }
 
+    private static void checkStatementParseRefused(String what, String dql) {
+        try {
+            ExpressionParser.parseStatement(dql, model());
+            fail++;
+            System.out.println("  FAIL " + what + " — parsed instead of being refused");
+        } catch (Throwable t) {
+            if (isCausedByIllegalArgument(t)) {
+                pass++;
+                System.out.println("  ok   " + what);
+            } else {
+                fail++;
+                System.out.println("  FAIL " + what + " — refused, but with " + t);
+            }
+        }
+    }
+
     private static boolean isCausedByIllegalArgument(Throwable t) {
         for (Throwable cause = t; cause != null; cause = cause.getCause())
             if (cause instanceof IllegalArgumentException)
@@ -333,8 +489,8 @@ public class ClientReadScopeCheck {
     private static void checkRefused(String what, String dql, Object scopeToken) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            SqlCompiled compiled = ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            SqlCompiled compiled = ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             fail++;
             System.out.println("  FAIL " + what);
             System.out.println("         compiled instead to " + compiled.getSql());
@@ -350,8 +506,8 @@ public class ClientReadScopeCheck {
     private static void check(String what, String dql, Object scopeToken, String expectedSql) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            SqlCompiled compiled = ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            SqlCompiled compiled = ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             if (expectedSql.equals(compiled.getSql())) {
                 pass++;
                 System.out.println("  ok   " + what);
