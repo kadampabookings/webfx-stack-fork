@@ -50,7 +50,10 @@ public final class SqlBuild {
 
     private boolean distinct;
 
-    private final HashMap<SqlClause, StringBuilder> sqlClauseBuilders = new HashMap<>();
+    /** Which statement this build is OF: SELECT, INSERT, UPDATE or DELETE. */
+    private final SqlClause statementClause;
+    /** The text of each clause, and the conditions ANDed onto the WHERE - see {@link SqlClauses}. */
+    private final SqlClauses clauses = new SqlClauses();
     private final HashMap<String /* table alias */, Map<Join, Join> /* joins */ > joins = new HashMap<>();
 
     private final HashMap<String, String> tableAliases = new HashMap<>();   // tableAlias => tableName (real SQL table or CTE alias for field resolution)
@@ -94,7 +97,7 @@ public final class SqlBuild {
         tableAliases.put(this.tableAlias, tableName);
         orderedAliases.add(this.tableAlias);
         this.dbmsSyntax = dbmsSyntax;
-        prepareAppend(clause, ""); // just for marking the clause
+        this.statementClause = clause;
     }
 
     public Object getSelectDomainClass() {
@@ -169,30 +172,27 @@ public final class SqlBuild {
     public String toSql() {
         if (sql == null) {
             StringBuilder sb = new StringBuilder();
-            StringBuilder select = getClauseBuilder(SqlClause.SELECT);
-            StringBuilder insert = getClauseBuilder(SqlClause.INSERT);
-            isQuery = select != null;
+            StringBuilder insert = statementClause == SqlClause.INSERT ? textOrEmpty(SqlClause.INSERT) : null;
+            isQuery = statementClause == SqlClause.SELECT;
             if (isQuery)
-                sb.append("select ").append(_if(distinct, "distinct ")).append(select).append(" from ");
-            else if (getClauseBuilder(SqlClause.UPDATE) != null)
+                sb.append("select ").append(_if(distinct, "distinct ")).append(textOrEmpty(SqlClause.SELECT)).append(" from ");
+            else if (statementClause == SqlClause.UPDATE)
                 sb.append("update ");
             else if (insert != null)
                 sb.append("insert into ");
-            else if (getClauseBuilder(SqlClause.DELETE) != null)
+            else if (statementClause == SqlClause.DELETE)
                 sb.append("delete ").append(_if(dbmsSyntax.repeatTableAliasAfterDelete(), tableAlias)).append(" from ");
-            //sb.append(_if(fromTablesCount > 1, "(")); // select * from (t1, t2) join ... (marche pas avec postgres)
             appendFromItems(sb, insert == null); // no alias allowed in insert sql statement
-            sb//.append(_if(fromTablesCount > 1, ") "))
-                    .append(_if(" set ", getClauseBuilder(SqlClause.UPDATE), "", sb))
+            sb.append(_if(" set ", clauses.text(SqlClause.UPDATE), "", sb))
                     .append(_if(" (", insert, ")", sb))
-                    .append(_if(" values (", getClauseBuilder(SqlClause.VALUES), ")", sb))
-                    .append(_if(" where ", getClauseBuilder(SqlClause.WHERE), "", sb))
-                    .append(_if(" group by ", getClauseBuilder(SqlClause.GROUP_BY), "", sb))
-                    .append(_if(" having ", getClauseBuilder(SqlClause.HAVING), "", sb))
-                    .append(_if(" order by ", getClauseBuilder(SqlClause.ORDER_BY), "", sb))
-                    .append(_if(" limit ", getClauseBuilder(SqlClause.LIMIT), "", sb))
-                    .append(_if(" offset ", getClauseBuilder(SqlClause.OFFSET), "", sb))
-                    .append(_if(" returning ", getClauseBuilder(SqlClause.RETURNING), "", sb));
+                    .append(_if(" values (", clauses.text(SqlClause.VALUES), ")", sb))
+                    .append(_if(" where ", clauses.where(), "", sb))
+                    .append(_if(" group by ", clauses.text(SqlClause.GROUP_BY), "", sb))
+                    .append(_if(" having ", clauses.text(SqlClause.HAVING), "", sb))
+                    .append(_if(" order by ", clauses.text(SqlClause.ORDER_BY), "", sb))
+                    .append(_if(" limit ", clauses.text(SqlClause.LIMIT), "", sb))
+                    .append(_if(" offset ", clauses.text(SqlClause.OFFSET), "", sb))
+                    .append(_if(" returning ", clauses.text(SqlClause.RETURNING), "", sb));
             sql = sb.toString();
         }
         return sql;
@@ -203,10 +203,9 @@ public final class SqlBuild {
             StringBuilder sb = new StringBuilder();
             sb.append("select count(*) from ");
             appendFromItems(sb, true);
-            sb//.append(_if(fromTablesCount > 1, ") "))
-                    .append(_if(" where ", getClauseBuilder(SqlClause.WHERE), "", sb))
-                    .append(_if(" group by ", getClauseBuilder(SqlClause.GROUP_BY), "", sb))
-                    .append(_if(" having ", getClauseBuilder(SqlClause.HAVING), "", sb));
+            sb.append(_if(" where ", clauses.where(), "", sb))
+                    .append(_if(" group by ", clauses.text(SqlClause.GROUP_BY), "", sb))
+                    .append(_if(" having ", clauses.text(SqlClause.HAVING), "", sb));
             countSql = sb.toString();
         }
         return countSql;
@@ -293,12 +292,13 @@ public final class SqlBuild {
         this.leftJoinMapping = leftJoinMapping;
     }
 
-    private StringBuilder getClauseBuilder(SqlClause clause) {
-        return sqlClauseBuilders.get(clause);
+    private StringBuilder textOrEmpty(SqlClause clause) {
+        StringBuilder text = clauses.text(clause);
+        return text != null ? text : new StringBuilder();
     }
 
     public int evaluateLimit() {
-        StringBuilder limit = getClauseBuilder(SqlClause.LIMIT);
+        StringBuilder limit = clauses.text(SqlClause.LIMIT);
         return Strings.isEmpty(limit) ? -1 : Numbers.intValue(limit);
     }
 
@@ -309,22 +309,21 @@ public final class SqlBuild {
         return prepareAppend(o.clause, o.separator);
     }
 
+    /** The buffer of a clause, ready for the next piece of SQL - see {@link SqlClauses#prepareAppend}. */
     public StringBuilder prepareAppend(SqlClause clause, String separator) {
-        StringBuilder clauseBuilder = sqlClauseBuilders.computeIfAbsent(clause, k -> new StringBuilder());
-        if (Strings.isNotEmpty(separator) && Strings.isNotEmpty(clauseBuilder) && !endsWith(clauseBuilder, separator) && !endsWith(clauseBuilder, "(") && !endsWith(clauseBuilder, "["))
-            clauseBuilder.append(separator);
-        return clauseBuilder;
+        return clauses.prepareAppend(clause, separator);
     }
 
-    private static boolean endsWith(StringBuilder sb, String s) {
-        int sbLength = sb.length();
-        int sLength = s.length();
-        if (sLength == 0 || sbLength < sLength)
-            return false;
-        for (int i = 0; i < sLength; i++)
-            if (sb.charAt(i + sbLength - sLength) != s.charAt(i))
-                return false;
-        return true;
+    /**
+     * ANDs a condition onto this select's WHERE - for the caller that holds a scope condition
+     * ({@link #admitRoot}); see {@link SqlClauses#where} for how it is rendered against the author's filter.
+     */
+    public void andWhere(String conditionSql) {
+        // The SQL is rendered once and kept: a condition arriving after that would be in neither text, or
+        // in the count's and not the statement's - and a missing condition here is a missing scope.
+        if (sql != null || countSql != null)
+            throw new IllegalStateException("A condition cannot be added to a WHERE that has already been rendered");
+        clauses.andWhere(conditionSql);
     }
 
     /*
@@ -584,18 +583,12 @@ public final class SqlBuild {
                     fieldAlias = asExpr.getAlias();
                     field = asExpr.getOperand();
                 }
-                // Compile the expression into an ephemeral clause
-                SqlClause ephemeral = SqlClause.VALUES;
-                StringBuilder origClause = sqlClauseBuilders.get(ephemeral);
-                sqlClauseBuilders.put(ephemeral, new StringBuilder());
-                dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileExpression(
-                    field, new Options(this, ephemeral, ", ", false, false, false, modelReader)
-                );
-                lateralSb.append(sqlClauseBuilders.get(ephemeral));
-                if (origClause != null)
-                    sqlClauseBuilders.put(ephemeral, origClause);
-                else
-                    sqlClauseBuilders.remove(ephemeral);
+                // Compiled off to the side, as VALUES: which emits columns with no table alias - what this has
+                // always done (see SqlClauses.detached for what the clause changes).
+                Expression<?> fieldExpression = field;
+                lateralSb.append(clauses.detached(SqlClause.VALUES, () ->
+                    dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileExpression(
+                        fieldExpression, new Options(this, SqlClause.VALUES, ", ", false, false, false, modelReader))));
                 // Manually append the AS alias
                 if (fieldAlias != null)
                     lateralSb.append(" as ").append(fieldAlias);
@@ -622,7 +615,7 @@ public final class SqlBuild {
     /** Returns this build's select columns as individual SQL texts, in emission order (so ordinal = index + 1). */
     public List<String> getSelectColumns() {
         List<String> columns = new ArrayList<>();
-        StringBuilder select = getClauseBuilder(SqlClause.SELECT);
+        StringBuilder select = clauses.text(SqlClause.SELECT);
         if (select == null)
             return columns;
         int depth = 0, start = 0;
@@ -649,21 +642,10 @@ public final class SqlBuild {
 
     /** Compiles an expression into a scratch clause (leaving all real clauses untouched) and returns its SQL text. */
     public String compileToScratchSqlText(Expression<?> expression, CompilerDomainModelReader modelReader) {
-        // HAVING (not VALUES): addColumnInClause strips the table alias in insert/values/update
-        // clauses, which would make the text never match the select columns (which are qualified)
-        SqlClause scratch = SqlClause.HAVING;
-        StringBuilder origClause = sqlClauseBuilders.get(scratch);
-        sqlClauseBuilders.put(scratch, new StringBuilder());
-        try {
+        // As HAVING, the clause in which a column keeps its table alias - see SqlClauses.detached.
+        return clauses.detached(SqlClause.HAVING, () ->
             dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileExpression(
-                expression, new Options(this, scratch, ", ", false, false, false, modelReader));
-            return sqlClauseBuilders.get(scratch).toString();
-        } finally {
-            if (origClause != null)
-                sqlClauseBuilders.put(scratch, origClause);
-            else
-                sqlClauseBuilders.remove(scratch);
-        }
+                expression, new Options(this, SqlClause.HAVING, ", ", false, false, false, modelReader)));
     }
 
     public String addJoinCondition(String table1Alias, String column1Name, String table2Alias, String table2Name, String column2Name, boolean leftOuter, Object table2DomainClass, CompilerDomainModelReader modelReader) {
@@ -827,10 +809,6 @@ public final class SqlBuild {
         try {
             setCompilingClass(domainClass);
             setCompilingTableAlias(sqlAlias);
-            // compileToScratchSqlText and not a scratch clause of our own: it uses HAVING rather than
-            // VALUES precisely because addColumnInClause strips the table alias in insert/values/update,
-            // which silently produced an UNQUALIFIED column here — a scope condition that reads as the
-            // outer table's column, which either fails to compile or, worse, does not.
             String conditionSql = compileToScratchSqlText(condition, modelReader);
             if (countJoins() != joinCountBefore)
                 throw new IllegalStateException(NAVIGATING_SCOPE_REFUSED + (entry == FromEntry.ROOT ? " (at the select root)" : " (reached by a join)"));
@@ -950,7 +928,7 @@ public final class SqlBuild {
         return condition && s != null ? s : "";
     }
 
-    private static String _if(String before, StringBuilder s, String after, StringBuilder sb) {
+    private static String _if(String before, CharSequence s, String after, StringBuilder sb) {
         if (Strings.isNotEmpty(s)) {
             if (before != null)
                 sb.append(before);

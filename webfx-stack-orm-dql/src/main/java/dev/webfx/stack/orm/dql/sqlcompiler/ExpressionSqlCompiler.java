@@ -420,39 +420,17 @@ public final class ExpressionSqlCompiler {
     }
 
     private static SqlBuild buildCommonSqlOrder(DqlStatement dqlStatement, SqlBuild sqlBuild, boolean grouped, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader) {
-        // Where the CALLER's own filter starts in the where buffer, so the scope below can parenthesise
-        // exactly it and nothing else. Recorded rather than assumed: this clause may already hold text.
-        StringBuilder whereBuilder = null;
-        int callerWhereStart = -1;
-        if (dqlStatement.getWhere() != null) {
-            whereBuilder = sqlBuild.prepareAppend(SqlClause.WHERE, "");
-            callerWhereStart = whereBuilder.length();
+        if (dqlStatement.getWhere() != null)
             compileExpression(dqlStatement.getWhere(), new Options(sqlBuild, SqlClause.WHERE, null, grouped, false, false, modelReader));
-        }
         // The select's own entity is admitted to the statement: tier-checked, and its scope condition
         // compiled - see SqlBuild.admitToFrom, the one gate every table read passes. Here and not before the
         // WHERE above, so that the condition's parameters are numbered after the caller's.
         String scopeSql = sqlBuild.admitRoot(modelReader);
-        if (scopeSql != null) {
-            // ANDed into the where of EVERY select the compiler builds, which is what makes it reach a
-            // subquery, a CTE body and each branch of a union without any of them being named here.
-            //
-            // BOTH sides are parenthesised. SQL binds `and` tighter than `or`, so:
-            // - a caller filter with a top-level `or`, followed by a bare `and (scope)`, reads as
-            //   `A or (B and scope)`: the scope constrains the last disjunct only, and
-            //   `where <anything> or <anything>` reads the whole table (missed until 2026-11-29 - it is the
-            //   side an attacker writes);
-            // - a rule with a top-level `or`, appended bare, reads as `(<filter> and A) or B`, which returns
-            //   rows the caller's own filter excluded.
-            // Unconditional rather than "only when needed": a rule that grows a second arm later must not
-            // depend on someone noticing that it now does. But only when a scope IS appended: with nothing
-            // ANDed on, the parentheses would change the SQL of every statement on the server for no gain.
-            if (whereBuilder != null && whereBuilder.length() > callerWhereStart) {
-                whereBuilder.insert(callerWhereStart, '(');
-                whereBuilder.append(')');
-            }
-            sqlBuild.prepareAppend(SqlClause.WHERE, " and ").append('(').append(scopeSql).append(')');
-        }
+        // ANDed onto the where of EVERY select the compiler builds, which is what makes it reach a subquery, a
+        // CTE body and each branch of a union without any of them being named here. How it is rendered
+        // against the caller's own filter - both sides parenthesised - is SqlClauses.where.
+        if (scopeSql != null)
+            sqlBuild.andWhere(scopeSql);
         if (dqlStatement.getOrderBy() != null)
             compileExpression(dqlStatement.getOrderBy(), new Options(sqlBuild, SqlClause.ORDER_BY, ", ", grouped, false, false, modelReader));
         if (dqlStatement.getLimit() != null && dbmsSyntax != HsqlSyntax.get()) // temporary fix
