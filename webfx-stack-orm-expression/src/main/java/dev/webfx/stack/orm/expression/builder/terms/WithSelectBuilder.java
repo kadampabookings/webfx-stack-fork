@@ -50,30 +50,32 @@ public final class WithSelectBuilder implements ReferenceResolver {
         // Build each CTE select, collecting resolved domain-class aliases as we go
         // so the main select can reference CTE aliases
         ThreadLocalReferenceResolver.pushReferenceResolver(this);
-        List<Object[]> ctes = new ArrayList<>(cteBuilders.size());
-        for (Object[] entry : cteBuilders) {
-            String alias = (String) entry[0];
-            SelectBuilder cteBuilder = (SelectBuilder) entry[1];
-            Select<?> cteSelect = cteBuilder.build();
-            ctes.add(new Object[]{alias, cteSelect, entry[2]});
-            // Register the CTE alias with the main select builder so it can resolve field references
-            mainSelectBuilder.addCteAlias(alias, cteSelect.getDomainClass());
-            // Index As-aliased field names so dot expressions like e.finalEvent can be resolved
-            if (cteSelect.getFields() != null) {
-                for (Expression<?> fieldExpr : cteSelect.getFields().getExpressions()) {
-                    if (fieldExpr instanceof As) {
-                        if (cteFieldAliasNames == null)
-                            cteFieldAliasNames = new HashMap<>();
-                        cteFieldAliasNames.computeIfAbsent(alias, k -> new HashSet<>())
-                                .add(((As<?>) fieldExpr).getAlias());
+        try { // popped in a finally: see DqlStatementBuilder.build()
+            List<Object[]> ctes = new ArrayList<>(cteBuilders.size());
+            for (Object[] entry : cteBuilders) {
+                String alias = (String) entry[0];
+                SelectBuilder cteBuilder = (SelectBuilder) entry[1];
+                Select<?> cteSelect = cteBuilder.build();
+                ctes.add(new Object[]{alias, cteSelect, entry[2]});
+                // Register the CTE alias with the main select builder so it can resolve field references
+                mainSelectBuilder.addCteAlias(alias, cteSelect.getDomainClass());
+                // Index As-aliased field names so dot expressions like e.finalEvent can be resolved
+                if (cteSelect.getFields() != null) {
+                    for (Expression<?> fieldExpr : cteSelect.getFields().getExpressions()) {
+                        if (fieldExpr instanceof As) {
+                            if (cteFieldAliasNames == null)
+                                cteFieldAliasNames = new HashMap<>();
+                            cteFieldAliasNames.computeIfAbsent(alias, k -> new HashSet<>())
+                                    .add(((As<?>) fieldExpr).getAlias());
+                        }
                     }
                 }
             }
+            //noinspection unchecked,rawtypes
+            return new WithSelect(ctes, mainSelectBuilder.build());
+        } finally {
+            ThreadLocalReferenceResolver.popReferenceResolver();
         }
-        Select<?> mainSelect = mainSelectBuilder.build();
-        ThreadLocalReferenceResolver.popReferenceResolver();
-        //noinspection unchecked,rawtypes
-        return new WithSelect(ctes, mainSelect);
     }
 
     @Override

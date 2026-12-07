@@ -97,6 +97,11 @@ public final class Select<T> extends DqlStatement<T> {
             having.collect(options);
         if (offset != null)
             offset.collect(options);
+        // A lateral subquery is in none of the clauses above. Only for a caller that asked for everything:
+        // the other walks have never seen what a lateral reads, and are left as they were.
+        if (lateralSubqueries != null && options.traverseSqlExpressible())
+            for (Object[] lateral : lateralSubqueries)
+                ((Select<?>) lateral[1]).collect(options);
     }
 
     @Override

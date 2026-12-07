@@ -34,5 +34,7 @@ public final class As<T> extends UnaryExpression<T> {
     @Override
     public void collect(CollectOptions options) {
         options.addTerm(this);  // We want the whole As expression to be sent to the server
+        if (options.traverseSqlExpressible()) // ... unless the caller asked for what is inside as well
+            operand.collect(options);
     }
 }

@@ -38,7 +38,7 @@ public final class ExpressionSqlCompiler {
      * is compiled from: CTE bodies, the main select, union branches and full-select lateral subqueries. Each of
      * those is a build with no parent, and each used to number its named parameters in a list of its own from
      * the same slot -- so two different caller values could both be emitted as {@code $1} and then bound to
-     * whichever name the merge saw first. See {@link SqlBuild#joinStatementParameterNames}.
+     * whichever name the merge saw first. See {@link SqlBuild#joinStatementParameters}.
      *
      * <p>Opened by the outermost select entry point and closed in a finally; a root compiled while one is open
      * joins it instead of opening its own. Thread-local for the reason {@link #COMPILING_SCOPE_TOKEN} is:
@@ -48,11 +48,13 @@ public final class ExpressionSqlCompiler {
 
     private static final class StatementParameters {
         final List<String> names = new ArrayList<>();
+        final int[] anonymousCount = new int[1]; // the unnamed `?` given a slot so far, statement-wide as well
+        final int[] maxPositionalEmitted = new int[1]; // see SqlBuild.refuseSlotCollision
         final int positionalCount;
         StatementParameters(int positionalCount) { this.positionalCount = positionalCount; }
     }
 
-    /** Runs a select compilation inside the statement's shared parameter list, opening it if none is open. */
+    /** Runs a statement's compilation inside the statement's shared parameter list, opening it if none is open. */
     private static <T> T inStatement(int positionalCount, java.util.function.Supplier<T> compilation) {
         if (STATEMENT_PARAMETERS.get() != null)
             return compilation.get(); // a root inside a statement already being compiled: join it
@@ -292,22 +294,21 @@ public final class ExpressionSqlCompiler {
     // Insert compilation
 
     public static SqlCompiled compileInsert(Insert insert, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = buildInsert(insert, dbmsSyntax, modelReader);
-        return sqlBuild.toSqlCompiled();
+        // A write is one statement with one parameter list as well: without this, a full-select lateral in
+        // one of its subqueries opened a list of its own, and its names were numbered over the write's.
+        return inStatement(maxPositionalParameterIndex(insert), () -> buildInsert(insert, dbmsSyntax, modelReader).toSqlCompiled());
     }
 
     // Update compilation
 
     public static SqlCompiled compileUpdate(Update update, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = buildUpdate(update, dbmsSyntax, modelReader);
-        return sqlBuild.toSqlCompiled();
+        return inStatement(maxPositionalParameterIndex(update), () -> buildUpdate(update, dbmsSyntax, modelReader).toSqlCompiled());
     }
 
     // Delete compilation
 
     public static SqlCompiled compileDelete(Delete delete, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = buildDelete(delete, dbmsSyntax, modelReader);
-        return sqlBuild.toSqlCompiled();
+        return inStatement(maxPositionalParameterIndex(delete), () -> buildDelete(delete, dbmsSyntax, modelReader).toSqlCompiled());
     }
 
 
@@ -383,11 +384,11 @@ public final class ExpressionSqlCompiler {
         // across all of them, rather than computing its own and numbering over a block the others also use.
         if (parent == null) {
             StatementParameters statement = STATEMENT_PARAMETERS.get();
-            if (statement != null && dqlStatement instanceof Select) {
+            if (statement != null) {
                 // One list and one offset for the whole statement (see STATEMENT_PARAMETERS). The outer
                 // statement's positional count already covers this root's own $n: maxPositionalParameterIndex
                 // walks CTE bodies, union branches and lateral subqueries.
-                sqlBuild.joinStatementParameterNames(statement.names);
+                sqlBuild.joinStatementParameters(statement.names, statement.anonymousCount, statement.maxPositionalEmitted);
                 sqlBuild.setNamedParameterOffset(statement.positionalCount);
             } else
                 sqlBuild.setNamedParameterOffset(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(dqlStatement));
@@ -411,17 +412,30 @@ public final class ExpressionSqlCompiler {
      * would return a maximum that is too low, and too low is a collision rather than an error.
      */
     private static int maxPositionalParameterIndex(DqlStatement<?> dqlStatement) {
-        // Selects only. An insert or an update carries parameters in clauses this does not read - the values
-        // it sets - so the maximum computed for one would be too low, and too low is a silent collision
-        // rather than an error. Leaving writes at 0 leaves them exactly as they compiled before; they have
-        // their own authorization plan, and nothing injects into them.
-        if (!(dqlStatement instanceof Select))
-            return 0;
-        Select<?> select = (Select<?>) dqlStatement;
         CollectOptions options = new CollectOptions()
                 .setIncludeParameter(true)
                 .setTraverseSelect(true)
+                // Into everything the other walks treat as one opaque term: a function call's arguments and
+                // order by, the operand of an `as`, the lateral subqueries of a nested select. A $n sits in
+                // any of them, and one this walk does not reach is a slot handed out twice (which
+                // SqlBuild.refuseSlotCollision now refuses, rather than emits).
+                .setTraverseSqlExpressible(true)
                 .setFilterPersistentTerms(false);
+        if (!(dqlStatement instanceof Select)) {
+            // A write. Left at 0 until 2026-12-07, on the argument that it carries parameters in a clause
+            // this did not read - the values it sets - so a maximum computed for one would be too low. Too
+            // low is what 0 was: `update Document set ref=?r where id=$1` emitted $1 for both. So the clause
+            // is read: EVERY clause of a write that can hold an expression is its set clause and the three
+            // DqlStatement itself collects (where, order by, limit).
+            ExpressionArray<?> setClause = dqlStatement instanceof Update ? ((Update<?>) dqlStatement).getSetClause()
+                    : dqlStatement instanceof Insert ? ((Insert<?>) dqlStatement).getSetClause()
+                    : null;
+            if (setClause != null)
+                setClause.collect(options);
+            dqlStatement.collect(options);
+            return maxPositionalParameterIndex(options);
+        }
+        Select<?> select = (Select<?>) dqlStatement;
         // EVERY clause of a select that can hold an expression. Compare it against Select's accessors when
         // one is added: a clause missing here yields a maximum that is too low, which is a collision rather
         // than an error, and the collision is silent. getAdditionalFromEntities is deliberately absent - it
@@ -433,14 +447,19 @@ public final class ExpressionSqlCompiler {
         for (Expression<?> clause : clauses)
             if (clause != null)
                 clause.collect(options);
-        int max = 0;
-        for (Expression<?> term : options.getCollectedTerms())
-            if (term instanceof ParameterReference && ((ParameterReference<?>) term).getIndex() > max)
-                max = ((ParameterReference<?>) term).getIndex();
+        int max = maxPositionalParameterIndex(options);
         // A lateral subquery is a select of its own, reached through none of the clauses above.
         if (select.getLateralSubqueries() != null)
             for (Object lateral : select.getLateralSubqueries())
                 max = Math.max(max, maxPositionalParameterIndex((Select<?>) ((Object[]) lateral)[1]));
+        return max;
+    }
+
+    private static int maxPositionalParameterIndex(CollectOptions options) {
+        int max = 0;
+        for (Expression<?> term : options.getCollectedTerms())
+            if (term instanceof ParameterReference && ((ParameterReference<?>) term).getIndex() > max)
+                max = ((ParameterReference<?>) term).getIndex();
         return max;
     }
 

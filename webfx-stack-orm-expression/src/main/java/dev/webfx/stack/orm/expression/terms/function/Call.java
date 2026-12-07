@@ -128,8 +128,12 @@ public final class Call<T> extends UnaryExpression<T> {
     public void collect(CollectOptions options) {
         if (!options.traverseSqlExpressible() && function.isSqlExpressible())
             options.addTerm(this);
-        else if (operand != null)
-            operand.collect(options);
+        else {
+            if (operand != null)
+                operand.collect(options);
+            if (orderBy != null && options.traverseSqlExpressible()) // an aggregate's own order by
+                orderBy.collect(options);
+        }
     }
 
     public static <T> List<T> orderBy(List<T> list, DomainReader<T> domainReader, Expression<T>... orderExpressions) {

@@ -93,9 +93,109 @@ public class ParameterNumberingCheck {
                 "select id from Document d where event=$1 union select id from Document d where cart=$2",
                 "(select d.id, d.id from document as d where d.event=$1) union (select d.id, d.id from document as d where d.cart=$2)", "[]", 2);
 
+        // WRITES. Left out of the numbering until 2026-12-07 - "an update carries parameters in clauses this
+        // does not read" - so a name in a write was numbered from 1 whatever $n the statement held. Measured
+        // before the fix: `update document as t1 set "ref"=$1 where t1.id=$1`.
+        check("update: a name lands past the caller's $n",
+                "update Document set ref=?r where id=$1",
+                "update document as t1 set \"ref\"=$2 where t1.id=$1", "[r]", 1);
+        check("update: the $n that sets the maximum is in the SET clause",
+                "update Document set ref=$2 where id=$1 and event=?e",
+                "set \"ref\"=$2 where t1.id=$1 and t1.event=$3", "[e]", 2);
+        check("update: the $n that sets the maximum is inside a subquery",
+                "update Document set ref=?r where person in (select id from Document where event=$2)",
+                "set \"ref\"=$3 where t1.person in (select tt1.id from document as tt1 where tt1.event=$2)", "[r]", 2);
+        check("delete: a name lands past the caller's $n",
+                "delete Document where id=$1 and ref=?r",
+                "where t1.id=$1 and t1.\"ref\"=$2", "[r]", 1);
+        // And the three shapes every write the system sends today has, which must not move.
+        check("update: pure $n is untouched",
+                "update Document set ref=$1, event=$2 where id=$3",
+                "update document as t1 set \"ref\"=$1, event=$2 where t1.id=$3", "[]", 3);
+        check("update: pure ? is untouched (the legacy change sets)",
+                "update Document set ref=?, event=? where id=?",
+                "update document as t1 set \"ref\"=$1, event=$2 where t1.id=$3", "[]", 0);
+        check("update: pure names are untouched",
+                "update Document set ref=?r where id=?id",
+                "update document as t1 set \"ref\"=$1 where t1.id=$2", "[r, id]", 0);
+
+        // THE UNNAMED `?`. It had a counter of its own, per root, beside the list of names - so it collided
+        // with a name in the same statement (`event=$1 and "ref"=$1` for `event=? and ref=?r`), and with
+        // itself across the roots of one statement (each union branch and CTE body counted from 1).
+        check("? is counted across the branches of a union",
+                "select id from Document where event=? union select id from Document where ref=?",
+                "where t1.event=$1) union (select t1.id, t1.id from document as t1 where t1.\"ref\"=$2)", "[]", 0);
+        check("? is counted across a CTE body and the main select",
+                "with c as (select id from Document where event=?) select id from Document where ref=?",
+                "where t1.event=$1) select t1.id, t1.id from document as t1 where t1.\"ref\"=$2", "[]", 0);
+        check("? after $n still lands past the positional block",
+                "select id from Document where event=$1 and ref=?",
+                "where t1.event=$1 and t1.\"ref\"=$2", "[]", 1);
+        checkRefused("? and a name in one statement are refused, not given the same slot",
+                "select id from Document where event=? and ref=?r");
+        checkRefused("in either order",
+                "select id from Document where ref=?r and event=?");
+        checkRefused("and across the branches of a union",
+                "select id from Document where event=? union select id from Document where ref=?r");
+        checkRefused("and in a write",
+                "update Document set ref=? where id=?id");
+
+        // A LATERAL. Not a numbering case, but it is why none of the above could be checked on a statement
+        // holding one: the count SQL rendered for every select had no lateral branch and threw.
+        check("a select with a lateral compiles, and its names are the statement's",
+                "select id from Document d, lateral (select count(id) as n from Document where event=$1 and ref=?r) x where cart=$2",
+                "cross join lateral (select count(t1.id) as n from document as t1 where t1.event=$1 and t1.\"ref\"=$3) as x where d.cart=$2", "[r]", 2);
+
+        // Places the walk for $n did not reach (found by the security review of 2026-12-07): each emitted
+        // $1 for the caller's value AND for the name.
+        check("a $n inside a function call is counted",
+                "select id from Document where ref=?r and lower(ref)=lower($1)",
+                "where t1.\"ref\"=$2 and lower(t1.\"ref\")=lower($1)", "[r]", 1);
+        check("a $n under an 'as' is counted",
+                "select id, $1 as x from Document where ref=?r",
+                "$1 as x from document as t1 where t1.\"ref\"=$2", "[r]", 1);
+        check("a $n in an aggregate's order by is counted",
+                "select string_agg(ref order by $2) from Document where ref=?r",
+                "where t1.\"ref\"=$3", "[r]", 2);
+        check("a $n in a lateral nested in a subquery is counted",
+                "select id from Document where ref=?r and person in (select id from Document d, lateral (select count(id) as n from Document where cart=$1) x)",
+                "t1.cart=$1) as x)", "[r]", 1);
+        check("and inside a function call in a write",
+                "update Document set ref=lower($1) where id=?id",
+                "set \"ref\"=lower($1) where t1.id=$2", "[id]", 1);
+        // A write is one statement too: the lateral's names used to be numbered in a list of their own.
+        check("a lateral inside a write shares the write's parameter list",
+                "update Document set ref=?r where person in (select id from Document d, lateral (select count(id) as n from Document where cart=?q) x)",
+                "t1.cart=$2) as x)", "[r, q]", 0);
+        checkRefused("and ? beside a name is refused there as everywhere",
+                "update Document set ref=? where person in (select id from Document d, lateral (select count(id) as n from Document where cart=?q) x)");
+
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");
         if (fail > 0)
             throw new AssertionError(fail + " parameter numbering checks failed");
+    }
+
+    private static void checkRefused(String what, String dql) {
+        try {
+            ParserDomainModelReaderMock model = new ParserDomainModelReaderMock()
+                    .declareFields("Document", "id,ref,event,person,cart");
+            SqlCompiled compiled = ExpressionSqlCompiler.compileStatement(
+                    ExpressionParser.parseStatement(dql, model), PostgresSyntax.get(), new CompilerDomainModelReaderMock());
+            fail++;
+            System.out.println("  FAIL " + what);
+            System.out.println("         compiled instead to " + compiled.getSql());
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && e.getMessage().contains("unnamed '?'")) {
+                pass++;
+                System.out.println("  ok   " + what);
+            } else {
+                fail++;
+                System.out.println("  FAIL " + what + " — refused, but with " + e);
+            }
+        } catch (Throwable t) {
+            fail++;
+            System.out.println("  FAIL " + what + " — refused, but with " + t);
+        }
     }
 
     private static void check(String what, String dql, String expectedSqlTail, String expectedNames, int expectedPositionalCount) {
@@ -104,7 +204,7 @@ public class ParameterNumberingCheck {
                     .declareFields("Document", "id,ref,event,person,cart")
                     .declareFields("DocumentLine", "id,document,item");
             SqlCompiled compiled;
-            if (dql.contains(" union ")) {
+            if (dql.contains(" union ") || !dql.startsWith("select ")) {
                 DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model);
                 compiled = ExpressionSqlCompiler.compileStatement(statement, PostgresSyntax.get(), new CompilerDomainModelReaderMock());
             } else {

@@ -43,9 +43,13 @@ public final class DotBuilder extends BinaryExpressionBuilder {
             boolean leftResolver = left instanceof ReferenceResolver;
             if (leftResolver)
                 ThreadLocalReferenceResolver.pushReferenceResolver((ReferenceResolver) left);
-            Expression rightExpression = right.build();
-            if (leftResolver)
-                ThreadLocalReferenceResolver.popReferenceResolver();
+            Expression rightExpression;
+            try {
+                rightExpression = right.build();
+            } finally { // see DqlStatementBuilder.build()
+                if (leftResolver)
+                    ThreadLocalReferenceResolver.popReferenceResolver();
+            }
             while (rightExpression instanceof ExpressionArray) {
                 Expression[] expressions = ((ExpressionArray) rightExpression).getExpressions();
                 if (expressions.length != 1)

@@ -75,11 +75,24 @@ public final class SqlBuild {
     /**
      * The statement's named parameters, in slot order. Only the ROOT build's list is used (children read it
      * through {@link #getParameterNames()}), and a root compiled as part of a larger statement -- a CTE body,
-     * a union branch, a lateral subquery -- {@link #joinStatementParameterNames joins} that statement's list
+     * a union branch, a lateral subquery -- {@link #joinStatementParameters joins} that statement's list
      * rather than keeping its own. See that method for what went wrong when each root kept its own.
      */
     private List<String> parameterNames;
-    public int parameterIndex;
+    /**
+     * How many unnamed {@code ?} the statement has been given a slot for so far. One counter for the whole
+     * statement, for the reason there is one list of names: it is held on the root, and a root compiled as
+     * part of a larger statement joins that statement's counter ({@link #joinStatementParameters}). An array
+     * only so that it can be shared.
+     */
+    private int[] anonymousParameterCount = new int[1];
+    /**
+     * The highest {@code $n} emitted so far, statement-wide like the two above. It exists to be compared with
+     * {@link #namedParameterOffset}, which is computed BEFORE compilation by walking the statement for its
+     * {@code $n}: a walk that misses one yields an offset that is too low, and then a name is given the slot
+     * of a {@code $n} - silently. See {@link #refuseSlotCollision}.
+     */
+    private int[] maxPositionalParameterEmitted = new int[1];
     /**
      * How many parameter slots the CLIENT's own {@code $n} references already occupy, so that the names
      * allocated below them start after the last one instead of colliding with it. Held on the root build and
@@ -145,10 +158,75 @@ public final class SqlBuild {
      * a person id and returned the people of whichever account had that number. A full-select lateral was
      * worse — its names were discarded entirely. Sharing the list gives each name one slot everywhere.
      */
-    public void joinStatementParameterNames(List<String> statementParameterNames) {
-        if (parent != null || !parameterNames.isEmpty())
+    public void joinStatementParameters(List<String> statementParameterNames, int[] statementAnonymousParameterCount, int[] statementMaxPositionalParameterEmitted) {
+        if (parent != null || !parameterNames.isEmpty() || anonymousParameterCount[0] != 0 || maxPositionalParameterEmitted[0] != 0)
             throw new IllegalStateException("Only a root build that has allocated no parameter yet can join a statement's parameter list");
         parameterNames = statementParameterNames;
+        // The unnamed `?` are counted statement-wide too. Each root used to count its own from 1, so
+        // `select ... where a=? union select ... where b=?` emitted $1 in both branches for two values.
+        anonymousParameterCount = statementAnonymousParameterCount;
+        maxPositionalParameterEmitted = statementMaxPositionalParameterEmitted;
+    }
+
+    /** Called for every {@code $n} emitted, so that one the offset did not account for is caught. */
+    public void notePositionalParameter(int index) {
+        SqlBuild root = getTopParent();
+        if (index > root.maxPositionalParameterEmitted[0])
+            root.maxPositionalParameterEmitted[0] = index;
+        root.refuseSlotCollision();
+    }
+
+    /**
+     * The check behind {@link #maxPositionalParameterEmitted}: no slot handed to a name or to an unnamed
+     * {@code ?} may be one a {@code $n} uses. It holds whenever the offset is right, so this never fires on a
+     * correct compiler - it is what turns "the walk for $n missed a place a parameter can sit" from two
+     * values in one slot into a refusal. Four such places were found on 2026-12-07 (inside a function call,
+     * under an {@code as}, in an aggregate's order by, in a lateral nested in a subquery), where
+     * {@code lower(ref)=lower($1) and ref=?r} emitted $1 twice.
+     */
+    private void refuseSlotCollision() {
+        if (maxPositionalParameterEmitted[0] > namedParameterOffset && (!parameterNames.isEmpty() || anonymousParameterCount[0] > 0))
+            throw new IllegalStateException("Parameter $" + maxPositionalParameterEmitted[0] + " was not counted when this statement's"
+                + " parameters were numbered (" + namedParameterOffset + " counted), so a named parameter would share its slot");
+    }
+
+    /**
+     * Said when one statement holds both an unnamed {@code ?} and a named parameter (or a server term, which
+     * is bound as one). The two were numbered by separate counters over the same slots, so
+     * {@code event=? and ref=?r} emitted {@code $1} for both and one value was bound in place of the other.
+     * Refused rather than renumbered: where the names go depends on how many {@code ?} the statement holds,
+     * which is only known once all of it is compiled, and {@code ?} is deprecated in favour of {@code $n} -
+     * which does mix with names, and is numbered ahead of them.
+     */
+    public static final String MIXED_PARAMETERS_REFUSED =
+        "A statement cannot use both unnamed '?' parameters and named parameters (or server-supplied terms):"
+        + " write the unnamed ones as $1, $2, ... instead";
+
+    /**
+     * The slot of a named parameter (or server term): the one it already has in this statement, or the next
+     * one. THE one place a name is given a slot - names are numbered after the caller's own {@code $n}.
+     */
+    public int allocateNamedParameterSlot(String name) {
+        SqlBuild root = getTopParent();
+        if (root.anonymousParameterCount[0] > 0)
+            throw new IllegalArgumentException(MIXED_PARAMETERS_REFUSED);
+        int index = root.parameterNames.indexOf(name); // reusing the slot if the name has been used before
+        if (index < 0) {
+            root.parameterNames.add(name);
+            index = root.parameterNames.size() - 1;
+        }
+        root.refuseSlotCollision();
+        return root.namedParameterOffset + index + 1;
+    }
+
+    /** The slot of the next unnamed {@code ?}: they are numbered in the order they are compiled. */
+    public int allocateAnonymousParameterSlot() {
+        SqlBuild root = getTopParent();
+        if (!root.parameterNames.isEmpty())
+            throw new IllegalArgumentException(MIXED_PARAMETERS_REFUSED);
+        int slot = root.namedParameterOffset + ++root.anonymousParameterCount[0];
+        root.refuseSlotCollision();
+        return slot;
     }
 
     public boolean hasParent() {
@@ -157,10 +235,6 @@ public final class SqlBuild {
 
     private SqlBuild getTopParent() {
         return parent == null ? this : parent.getTopParent();
-    }
-
-    public int incrementParameterIndex() {
-        return ++getTopParent().parameterIndex;
     }
 
     public void setNamedParameterOffset(int namedParameterOffset) {
@@ -257,27 +331,7 @@ public final class SqlBuild {
             else if (getClauseBuilder(SqlClause.DELETE) != null)
                 sb.append("delete ").append(_if(dbmsSyntax.repeatTableAliasAfterDelete(), tableAlias)).append(" from ");
             //sb.append(_if(fromTablesCount > 1, "(")); // select * from (t1, t2) join ... (marche pas avec postgres)
-            boolean first = true;
-            for (String tableAlias : orderedAliases) {
-                if (!isJoinTableAlias(tableAlias)) {
-                    // Check if this is a lateral subquery
-                    if (lateralSqlMap != null && lateralSqlMap.containsKey(tableAlias)) {
-                        sb.append(" cross join lateral (").append(lateralSqlMap.get(tableAlias)).append(") as ").append(tableAlias);
-                        continue;
-                    }
-                    // Use CTE name if available (for SQL generation), otherwise use real table name
-                    String tableName = (cteAliasTableNames != null && cteAliasTableNames.containsKey(tableAlias))
-                            ? cteAliasTableNames.get(tableAlias)
-                            : tableAliases.get(tableAlias);
-                    if (!first)
-                        sb.append(", ");
-                    sb.append(dbmsSyntax.quoteTableIfReserved(tableName)); // tableName
-                    if (insert == null) // no alias allowed in insert sql statement
-                        sb.append(" as ").append(tableAlias); // may need ` as ` instead of ` ` for some dbms
-                    first = false;
-                    appendJoinsRecursively(tableAlias, sb); // depth-first: all sub-joins before the next base table
-                }
-            }
+            appendFromItems(sb, insert == null); // no alias allowed in insert sql statement
             sb//.append(_if(fromTablesCount > 1, ") "))
                     .append(_if(" set ", getClauseBuilder(SqlClause.UPDATE), "", sb))
                     .append(_if(" (", insert, ")", sb))
@@ -298,20 +352,7 @@ public final class SqlBuild {
         if (countSql == null) {
             StringBuilder sb = new StringBuilder();
             sb.append("select count(*) from ");
-            boolean first = true;
-            for (String tableAlias : orderedAliases) {
-                if (!isJoinTableAlias(tableAlias)) {
-                    String tableName = (cteAliasTableNames != null && cteAliasTableNames.containsKey(tableAlias))
-                            ? cteAliasTableNames.get(tableAlias)
-                            : tableAliases.get(tableAlias);
-                    if (!first)
-                        sb.append(", ");
-                    sb.append(dbmsSyntax.quoteTableIfReserved(tableName)); // tableName
-                    sb.append(" as ").append(tableAlias); // may need ` as ` instead of ` ` for some dbms
-                    first = false;
-                    appendJoinsRecursively(tableAlias, sb); // depth-first: all sub-joins before the next base table
-                }
-            }
+            appendFromItems(sb, true);
             sb//.append(_if(fromTablesCount > 1, ") "))
                     .append(_if(" where ", getClauseBuilder(SqlClause.WHERE), "", sb))
                     .append(_if(" group by ", getClauseBuilder(SqlClause.GROUP_BY), "", sb))
@@ -319,6 +360,37 @@ public final class SqlBuild {
             countSql = sb.toString();
         }
         return countSql;
+    }
+
+    /**
+     * The tables this select reads, as they are written after `from`: base tables, common table expressions
+     * and lateral subqueries in the order they were registered, each base table followed by its joins.
+     *
+     * <p>ONE rendering for the statement and for its count. They were two copies, and the count's had no
+     * lateral branch: it looked the lateral's alias up as a table, found none, and threw a
+     * NullPointerException - on every select with a lateral, since the count is rendered for all of them.
+     */
+    private void appendFromItems(StringBuilder sb, boolean withAlias) {
+        boolean first = true;
+        for (String tableAlias : orderedAliases) {
+            if (isJoinTableAlias(tableAlias))
+                continue; // written after the table it joins, by appendJoinsRecursively
+            if (lateralSqlMap != null && lateralSqlMap.containsKey(tableAlias)) {
+                sb.append(" cross join lateral (").append(lateralSqlMap.get(tableAlias)).append(") as ").append(tableAlias);
+                continue;
+            }
+            // Use CTE name if available (for SQL generation), otherwise use real table name
+            String tableName = (cteAliasTableNames != null && cteAliasTableNames.containsKey(tableAlias))
+                    ? cteAliasTableNames.get(tableAlias)
+                    : tableAliases.get(tableAlias);
+            if (!first)
+                sb.append(", ");
+            sb.append(dbmsSyntax.quoteTableIfReserved(tableName)); // tableName
+            if (withAlias)
+                sb.append(" as ").append(tableAlias); // may need ` as ` instead of ` ` for some dbms
+            first = false;
+            appendJoinsRecursively(tableAlias, sb); // depth-first: all sub-joins before the next base table
+        }
     }
 
     public void setDistinct(boolean distinct) {
