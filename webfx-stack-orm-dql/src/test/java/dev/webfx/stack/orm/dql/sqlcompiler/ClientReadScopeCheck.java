@@ -169,7 +169,7 @@ public class ClientReadScopeCheck {
         // defines that, in accountCanAccessPersonOrders, whose body is
         // `p?.frontendAccount=a or p?.accountPerson?.frontendAccount=a` - but not in a form that can be
         // injected: the second arm is a two-hop PATH, a path registers a join, and that is what
-        // compileJoinScopePredicate refuses by name. Re-expressed here with the hop moved inside a
+        // compileScopeCondition refuses by name. Re-expressed here with the hop moved inside a
         // subquery, so both arms read a local column of the scoped row and neither navigates.
         //
         // `in (select ...)` rather than `exists(...)`: the subquery is UNCORRELATED - which people an
@@ -186,7 +186,7 @@ public class ClientReadScopeCheck {
 
         // THE JOIN POINT: it parenthesises what it injects (SqlBuild emits " and (" + scopePredicate + ")"),
         // so the two arms stay one term inside the ON clause. The subquery arm registers nothing on the outer
-        // build - its table goes in its own FROM as tt1 - so compileJoinScopePredicate does not refuse it.
+        // build - its table goes in its own FROM as tt1 - so compileScopeCondition does not refuse it.
         check("the ownership rule, subquery arm and all, survives a table reached by a join",
               "select id from Document d where person.email=$1", 5,
               "select d.id, d.id from document as d join person j2 on j2.id=d.person_id"
@@ -353,6 +353,25 @@ public class ClientReadScopeCheck {
         checkRefused("and 'this' is refused in it, rather than naming the lateral's own table",
               "select id from Person where email=$1", 5);
         ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
+        // THE GATE. Every table a statement reads is asked about in one place, SqlBuild.admitToFrom - tier
+        // check and scope condition both - and a build refuses to render SQL for a table that did not come
+        // through it. So a way into the FROM clause added later without a decision is an error, not a table
+        // read with no scope. Shown on a build whose root was never admitted.
+        try {
+            new dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlBuild(null, new dev.webfx.stack.orm.dql.sqlcompiler.sql.CompilationContext(null, 0),
+                "Document", null, dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlClause.SELECT, PostgresSyntax.get(), compilerModel()).toSql();
+            fail++;
+            System.out.println("  FAIL a table that was not admitted is not rendered - it compiled");
+        } catch (IllegalStateException e) {
+            if (e.getMessage().contains("was not admitted")) {
+                pass++;
+                System.out.println("  ok   a table that was not admitted is not rendered");
+            } else {
+                fail++;
+                System.out.println("  FAIL a table that was not admitted is not rendered — " + e);
+            }
+        }
 
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");
         if (fail > 0)

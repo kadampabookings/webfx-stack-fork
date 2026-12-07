@@ -297,23 +297,10 @@ public final class ExpressionSqlCompiler {
             for (Object entity : select.getAdditionalFromEntities()) {
                 Object[] entityArr = (Object[]) entity;
                 String alias = (String) entityArr[1];
-                if (entityArr.length > 2) {
-                    // CTE reference: {domainClass, alias, cteName}. The emitted SQL reads the CTE, not the base
-                    // table, and the CTE's own body is a select built through buildCommonSqlOrder — so it is
-                    // already tier-checked AND scoped there. Nothing to add here.
-                    String cteName = (String) entityArr[2];
-                    String realTableName = modelReader.getDomainClassSqlTableName(entityArr[0]);
-                    sqlBuild.registerCteFromTable(cteName, realTableName, alias);
-                } else {
-                    // A plain comma-join additional-FROM base table: `from A a, B b`. B is a second root the
-                    // statement reads, but it is registered as a bare table and never gets its own
-                    // buildCommonSqlOrder — so neither the tier check at the root nor the row scope reaches it.
-                    // Refuse it here (stricter than the root tier: it must be freely public, since nothing
-                    // governs a comma-joined entity). Same isCompilingScopeCondition guard as the root check.
-                    if (!sqlBuild.isCompilingScopeCondition())
-                        ClientReadTier.refuseIfUnreadableAsAdditionalFrom(entityArr[0], sqlBuild.getScopeToken());
-                    sqlBuild.registerFromTable(modelReader.getDomainClassSqlTableName(entityArr[0]), alias);
-                }
+                if (entityArr.length > 2) // a CTE read by name: {domainClass, alias, cteName}
+                    sqlBuild.registerCteFromTable((String) entityArr[2], entityArr[0], alias, modelReader);
+                else // a further base table: `from A a, B b`
+                    sqlBuild.registerFromTable(entityArr[0], alias, modelReader);
             }
         // Register lateral subqueries
         if (select.getLateralSubqueries() != null)
@@ -442,64 +429,29 @@ public final class ExpressionSqlCompiler {
             callerWhereStart = whereBuilder.length();
             compileExpression(dqlStatement.getWhere(), new Options(sqlBuild, SqlClause.WHERE, null, grouped, false, false, modelReader));
         }
-        // Read tier. Refused at THIS point rather than in the shape read by the guard, for the one shape that
-        // escapes that shape: a CTE body or subquery rooted at a class the caller's tier may not root. The
-        // guard keys on the statement's single root; this fires once per select the compiler builds, so the
-        // Letter in `with l as (select id from Letter) select … from Event` is caught where it is built. Same
-        // isCompilingScopeCondition guard as the scope below: a server-authored condition is not a client read.
-        // A refusal throws and abandons the compile, so no SQL runs — see ClientReadTier for why it must.
-        if (!sqlBuild.isCompilingScopeCondition())
-            ClientReadTier.refuseIfUnreadable(dqlStatement.getDomainClass(), sqlBuild.getScopeToken());
-        // Data scope. ANDed into the where of EVERY select the compiler builds, which is what makes it reach
-        // a subquery, a CTE body and each branch of a union without any of them being named here. Compiled
-        // like any other expression, so the denying reader sees every column it touches and its parameters
-        // are numbered alongside the caller's rather than spliced in as text.
-        Expression<?> scopeCondition = sqlBuild.isCompilingScopeCondition() ? null
-            : ClientReadScope.conditionFor(dqlStatement.getDomainClass(), sqlBuild.getScopeToken());
-        if (scopeCondition != null) {
-            // The row being scoped is recorded before the condition is compiled, so that a 'this' inside it
-            // - the term that correlates a subquery back to this row - knows what alias to emit. It cannot
-            // read that from the build it is compiled by: inside exists(select Document where person = this)
-            // that build is the subquery's, whose compiling class is Document.
-            CompilationContext context = sqlBuild.getContext();
-            CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(dqlStatement.getDomainClass(), sqlBuild.getClassAlias(dqlStatement.getDomainClass(), modelReader));
-            try {
-                // Parenthesised, exactly as SqlBuild does for a join's predicate: a rule with a top-level
-                // `or` appended bare regroups the caller's own where clause, since `<filter> and A or B` is
-                // read as `(<filter> and A) or B` - which returns rows the caller's own filter excluded.
-                // Unconditional rather than "only when the rule needs it": the join point parenthesises
-                // unconditionally too, and a rule that grows a second arm later must not depend on someone
-                // noticing that it now does.
-                // Refused here too, though at the ROOT a navigating condition compiles to valid and correct
-                // SQL: the join is registered before the where that reads it, and when the statement reaches
-                // the same entity by two paths the scope binds the one the rule named. Refused anyway,
-                // because allowing it here and refusing it at the join point is the worse of both. A rule
-                // that navigates would then pass every test whose statement reads the entity as a root and
-                // throw the first time some other statement joins it — a defect that ships, and surfaces in
-                // whichever query happens to join first. It is also the expensive shape the mechanism warns
-                // against: a join added to EVERY read of the entity, evaluated per row.
-                int joinCountBefore = sqlBuild.countJoins();
-                String scopeSql = sqlBuild.compileToScratchSqlText(scopeCondition, modelReader);
-                if (sqlBuild.countJoins() != joinCountBefore)
-                    throw new IllegalStateException(SqlBuild.NAVIGATING_SCOPE_REFUSED + " (at the select root)");
-                // BOTH sides are parenthesised, and the caller's side is the half this missed until
-                // 2026-11-29. SQL binds `and` tighter than `or`, so appending `and (scope)` to a caller
-                // filter that has a top-level `or` yields `A or (B and scope)` — the scope constrains the
-                // last disjunct only, and `where <anything> or <anything>` reads the whole table. The
-                // note below this one had already reasoned the mirror case through for the RULE's own
-                // top-level `or` and parenthesised that; the caller's filter is the same regrouping seen
-                // from the other side, and it is the one an attacker writes.
-                //
-                // Wrapped only when a scope is actually appended: with nothing ANDed on, the parentheses
-                // would change the emitted SQL of every statement on the server for no gain.
-                if (whereBuilder != null && whereBuilder.length() > callerWhereStart) {
-                    whereBuilder.insert(callerWhereStart, '(');
-                    whereBuilder.append(')');
-                }
-                sqlBuild.prepareAppend(SqlClause.WHERE, " and ").append('(').append(scopeSql).append(')');
-            } finally {
-                context.exitScopeCondition(previousScopeRow);
+        // The select's own entity is admitted to the statement: tier-checked, and its scope condition
+        // compiled - see SqlBuild.admitToFrom, the one gate every table read passes. Here and not before the
+        // WHERE above, so that the condition's parameters are numbered after the caller's.
+        String scopeSql = sqlBuild.admitRoot(modelReader);
+        if (scopeSql != null) {
+            // ANDed into the where of EVERY select the compiler builds, which is what makes it reach a
+            // subquery, a CTE body and each branch of a union without any of them being named here.
+            //
+            // BOTH sides are parenthesised. SQL binds `and` tighter than `or`, so:
+            // - a caller filter with a top-level `or`, followed by a bare `and (scope)`, reads as
+            //   `A or (B and scope)`: the scope constrains the last disjunct only, and
+            //   `where <anything> or <anything>` reads the whole table (missed until 2026-11-29 - it is the
+            //   side an attacker writes);
+            // - a rule with a top-level `or`, appended bare, reads as `(<filter> and A) or B`, which returns
+            //   rows the caller's own filter excluded.
+            // Unconditional rather than "only when needed": a rule that grows a second arm later must not
+            // depend on someone noticing that it now does. But only when a scope IS appended: with nothing
+            // ANDed on, the parentheses would change the SQL of every statement on the server for no gain.
+            if (whereBuilder != null && whereBuilder.length() > callerWhereStart) {
+                whereBuilder.insert(callerWhereStart, '(');
+                whereBuilder.append(')');
             }
+            sqlBuild.prepareAppend(SqlClause.WHERE, " and ").append('(').append(scopeSql).append(')');
         }
         if (dqlStatement.getOrderBy() != null)
             compileExpression(dqlStatement.getOrderBy(), new Options(sqlBuild, SqlClause.ORDER_BY, ", ", grouped, false, false, modelReader));

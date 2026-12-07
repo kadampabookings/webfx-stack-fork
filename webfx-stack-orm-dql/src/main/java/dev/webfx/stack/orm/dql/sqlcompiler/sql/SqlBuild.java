@@ -65,6 +65,8 @@ public final class SqlBuild {
      */
     private final Set<String> generatedAliases = new HashSet<>();
     private final Set<String> joinAliases = new HashSet<>();
+    /** The SQL aliases of the tables that came in through {@link #admitToFrom} - which must be all of them. */
+    private final Set<String> admittedAliases = new HashSet<>();
     private final HashMap<String, QueryColumnToEntityFieldMapping> fullColumnNameToColumnMappings = new HashMap<>(); // tableAlias.columnName => columnMapping
     //private int fromTablesCount;
     /**
@@ -219,6 +221,15 @@ public final class SqlBuild {
      * NullPointerException - on every select with a lateral, since the count is rendered for all of them.
      */
     private void appendFromItems(StringBuilder sb, boolean withAlias) {
+        // Every table rendered was asked about at the gate. Checked HERE because this is the one place a
+        // FROM clause is written (the statement's and its count's alike), over the list it is written from:
+        // a way into the FROM clause added without going through admitToFrom would otherwise read its table
+        // with no tier check and no scope, silently. A lateral subquery is not a table - its own tables
+        // were admitted by the build that compiled it.
+        for (String alias : orderedAliases)
+            if (!admittedAliases.contains(alias) && (lateralSqlMap == null || !lateralSqlMap.containsKey(alias)))
+                throw new IllegalStateException("Table '" + tableAliases.get(alias) + "' (alias " + alias + ") is read by this statement"
+                    + " but was not admitted to it - every table must enter through SqlBuild.admitToFrom");
         boolean first = true;
         for (String tableAlias : orderedAliases) {
             if (isJoinTableAlias(tableAlias))
@@ -490,10 +501,12 @@ public final class SqlBuild {
             appendJoinsRecursively(join.table2Alias, sb);
     }
 
-    public void registerFromTable(String tableName, String tableAlias) {
+    /** Adds a further base table to the FROM clause: {@code from A a, B b}. See {@link FromEntry#COMMA_JOIN}. */
+    public void registerFromTable(Object domainClass, String tableAlias, CompilerDomainModelReader modelReader) {
         if (tableAlias != null)
             tableAlias = declareUserAlias(tableAlias);
-        tableAliases.put(tableAlias, tableName);
+        admitToFrom(FromEntry.COMMA_JOIN, domainClass, tableAlias, modelReader); // refused here, or not at all
+        tableAliases.put(tableAlias, modelReader.getDomainClassSqlTableName(domainClass));
         orderedAliases.add(tableAlias);
     }
 
@@ -506,10 +519,12 @@ public final class SqlBuild {
         recordLogicalAlias(cteName, tableAlias);
     }
 
-    public void registerCteFromTable(String cteName, String realTableName, String tableAlias) {
+    /** Adds a CTE, read by name, to the FROM clause. See {@link FromEntry#CTE_REFERENCE}. */
+    public void registerCteFromTable(String cteName, Object domainClass, String tableAlias, CompilerDomainModelReader modelReader) {
         if (tableAlias != null)
             tableAlias = declareUserAlias(tableAlias);
-        tableAliases.put(tableAlias, realTableName); // real table name for field resolution
+        admitToFrom(FromEntry.CTE_REFERENCE, domainClass, tableAlias, modelReader);
+        tableAliases.put(tableAlias, modelReader.getDomainClassSqlTableName(domainClass)); // real table name for field resolution
         orderedAliases.add(tableAlias);
         if (cteAliasTableNames == null)
             cteAliasTableNames = new HashMap<>();
@@ -675,7 +690,7 @@ public final class SqlBuild {
             join.table2Alias = generateAlias(true);
             tableAliases.put(join.table2Alias, table2Name);
             orderedAliases.add(join.table2Alias);
-            join.scopePredicate = compileJoinScopePredicate(table2DomainClass, join.table2Alias, modelReader);
+            join.scopePredicate = admitToFrom(FromEntry.JOIN, table2DomainClass, join.table2Alias, modelReader);
             table1Joins.put(join, join);
         }
         if (table2Alias == null)
@@ -704,66 +719,122 @@ public final class SqlBuild {
     }
 
     /**
-     * The scope condition for a table reached by a JOIN, as SQL, or null.
+     * THE GATE: what read authorization a table gets for being read by this statement.
      *
-     * <p>A joined table gets no SqlBuild of its own, so the condition added to every select would never
-     * reach it — {@code d.person.email} reads a person through a join and nothing else. This is the second
-     * injection point.
+     * <p>Every table this build reads passes through here exactly once, whichever of the four ways it came
+     * in by ({@link FromEntry}), and this is the only place that asks the read tier ({@code ClientReadTier})
+     * or a read-scope rule ({@code ClientReadScope}) anything. So the answer to "is every table a client
+     * statement reads governed?" is this method, and not a search for the places that remembered to ask.
+     * A build refuses to render a FROM clause holding a table that did not come through
+     * ({@link #appendFromItems}).
      *
-     * <p><b>Compiled now, at registration, and not when the join is emitted.</b> Emission happens inside
-     * toSql(), and toCountSql() renders the same joins again, so a predicate compiled there would allocate
-     * its parameters twice. Here it goes through the ordinary compileExpression, which numbers its
-     * parameters alongside the caller's and puts every column it names in front of the denying reader.
+     * <p>Returns the table's scope condition as SQL, for the caller to AND in where this kind of entry
+     * carries one - the select's WHERE for a {@link FromEntry#ROOT}, the join's ON for a
+     * {@link FromEntry#JOIN} - or null when there is none to add. Throws when the tier refuses the table.
      *
-     * <p>The predicate is compiled with the JOINED entity as the compiling context, since that is what it
-     * was parsed against, then the context is put back.
+     * <p><b>Inside a scope condition nothing is asked</b> (the first test below, and the only one): a
+     * condition is server-authored and already says exactly what it means, so the tables its subqueries and
+     * joins name are read as written. That is also what makes a cyclic set of conditions terminate - except
+     * through a full-select lateral subquery, which steps out of the condition and is scoped again
+     * ({@link CompilationContext#suspendScopeCondition}): a rule whose lateral reads the entity the rule
+     * scopes recurses until the stack overflows. No rule holds a lateral; one that needs to should not read
+     * its own entity in it.
+     *
+     * <p><b>What it does not see</b>, so that nobody takes it for more than it is: a table read inside a SQL
+     * function the statement calls; and whether the class it was asked about is the table registered under
+     * that alias - a join passes them separately ({@link #addJoinCondition}), and a join given no class is
+     * admitted with no scope.
+     *
+     * <p><b>Adding a way into the FROM clause</b>: add the constant to {@link FromEntry}, call this from the
+     * method that registers the table, and decide its case in the switch. The compiler will not let the
+     * switch be skipped ({@link #appendFromItems}), but only a person can decide what the case should do - and
+     * "nothing" has to be argued, as it is for a comma-join and for a CTE reference.
      */
-    private String compileJoinScopePredicate(Object table2DomainClass, String table2Alias, CompilerDomainModelReader modelReader) {
-        if (table2DomainClass == null || modelReader == null || isCompilingScopeCondition())
-            return null; // no scope inside a scope - see compilingScopeCondition
-        Expression<?> condition = dev.webfx.stack.orm.dql.sqlcompiler.ClientReadScope.conditionFor(table2DomainClass, getScopeToken());
+    private String admitToFrom(FromEntry entry, Object domainClass, String sqlAlias, CompilerDomainModelReader modelReader) {
+        admittedAliases.add(sqlAlias);
+        if (isCompilingScopeCondition())
+            return null;
+        switch (entry) {
+            case CTE_REFERENCE:
+                return null;
+            case COMMA_JOIN:
+                dev.webfx.stack.orm.dql.sqlcompiler.ClientReadTier.refuseIfUnreadableAsAdditionalFrom(domainClass, getScopeToken());
+                return null;
+            case ROOT:
+                // A refusal throws and abandons the compile, so no SQL runs - see ClientReadTier for why it
+                // must. It fires once per select the compiler builds, which is what catches the Letter in
+                // `with l as (select id from Letter) select ... from Event` where it is built.
+                dev.webfx.stack.orm.dql.sqlcompiler.ClientReadTier.refuseIfUnreadable(domainClass, getScopeToken());
+                return compileScopeCondition(entry, domainClass, sqlAlias, modelReader);
+            case JOIN:
+                return compileScopeCondition(entry, domainClass, sqlAlias, modelReader);
+            default:
+                throw new IllegalStateException("No read authorization is decided for a table entering the FROM clause as " + entry);
+        }
+    }
+
+    /**
+     * Admits the entity this build is a select OF (or a write on) - see {@link FromEntry#ROOT} - and returns
+     * its scope condition as SQL, or null. Called once per build, after the caller's own WHERE is compiled:
+     * the condition is ANDed after it, so its parameters are numbered after it too.
+     */
+    public String admitRoot(CompilerDomainModelReader modelReader) {
+        // No class or alias to pass: they are this build's own, so the table asked about is the table read.
+        return admitToFrom(FromEntry.ROOT, selectDomainClass, tableAlias, modelReader);
+    }
+
+    /**
+     * The scope condition of {@code domainClass}, compiled to SQL for the row at {@code sqlAlias}; null when
+     * the entity has none under this statement's scope.
+     *
+     * <p>Compiled like any other expression, so the denying reader sees every column it touches and its
+     * parameters are numbered alongside the caller's rather than spliced in as text. And compiled NOW, when
+     * the table is admitted, not when the SQL is rendered: {@link #toSql()} and {@link #toCountSql()} render
+     * the same joins, so a predicate compiled there would allocate its parameters twice.
+     *
+     * <p>The condition was parsed against the scoped entity, so it is compiled as that entity, at that
+     * row's alias - otherwise its columns resolve against whatever this build happens to be compiling. The
+     * same row is recorded as what {@code this} stands for ({@link CompilationContext#enterScopeCondition}):
+     * a subquery of the condition gets a build of its own and cannot read it from here.
+     */
+    private String compileScopeCondition(FromEntry entry, Object domainClass, String sqlAlias, CompilerDomainModelReader modelReader) {
+        if (domainClass == null || modelReader == null)
+            return null;
+        Expression<?> condition = dev.webfx.stack.orm.dql.sqlcompiler.ClientReadScope.conditionFor(domainClass, getScopeToken());
         if (condition == null)
             return null;
-        // A scope predicate that navigates registers a join while we are registering one. It is refused by
-        // name: a scope condition is meant to be a local test on the entity it scopes - see the plan's note
-        // on keeping them cheap - and one that navigates needs a different mechanism, not a subtler version
-        // of this one. The join count is taken here and compared after the predicate compiles, BELOW.
+        // A scope condition that NAVIGATES - a dot path on the scoped entity - registers a join while it is
+        // being compiled, and is refused by name: a scope condition is meant to be a local test on the row
+        // it scopes, and the hop belongs in a subquery.
         //
-        // This replaces a re-entrancy flag that could not fire. It tested a `compilingJoinScope` field, but
-        // that field was set together with compilingScopeCondition, and the FIRST line of this method
-        // returns null whenever compilingScopeCondition is set - so the nested call left before the flag was
-        // ever consulted, and the throw was unreachable. What actually happened instead: the navigated join
-        // was appended AFTER the join whose ON clause referenced it, producing
+        // Reached by a join, the navigated join was appended AFTER the join whose ON clause referenced it:
         //     join message j2 on j2.id=r.message_id and (j4.viewer_person_id=$3)
         //     join conversation j4 on j4.id=j2.conversation_id
-        // which Postgres rejects with `missing FROM-clause entry for table "j4"`. Fails closed, but at
-        // execution with a syntax-shaped error instead of here, with the cause named - exactly what this
-        // guard exists to prevent. Found by ChatReadScopeCheck's last case.
+        // which Postgres rejects with `missing FROM-clause entry for table "j4"` - failing closed, but at
+        // execution, with a syntax-shaped error (found by ChatReadScopeCheck's last case).
         //
-        // Counted rather than detected by re-entry because the nested registration does not come back
-        // through this method at all; the join map growing is the only evidence that the predicate left the
-        // row it was supposed to test.
+        // At a select root it compiles to valid and correct SQL, and is refused anyway, because allowing it
+        // there and refusing it at a join is the worse of both: a rule that navigates would pass every test
+        // whose statement reads the entity as a root and throw the first time some other statement joins it.
+        // It is also the expensive shape: a join added to EVERY read of the entity, evaluated per row.
+        //
+        // Counted rather than detected by re-entry: the nested registration returns at the first line of
+        // admitToFrom, so the join map growing is the only evidence that the condition left its row.
         int joinCountBefore = countJoins();
         Object previousClass = getCompilingClass();
         String previousAlias = getCompilingTableAlias();
-        // Same recording as at the select injection point: the joined row is what 'this' stands for in a
-        // condition compiled here, and a subquery of that condition gets a build of its own.
-        CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(table2DomainClass, table2Alias);
+        CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(domainClass, sqlAlias);
         try {
-            // The predicate was parsed against the JOINED entity, so it is compiled as that entity, at the
-            // join's own alias — otherwise its columns resolve against whatever select we happen to be in.
-            setCompilingClass(table2DomainClass);
-            setCompilingTableAlias(table2Alias);
+            setCompilingClass(domainClass);
+            setCompilingTableAlias(sqlAlias);
             // compileToScratchSqlText and not a scratch clause of our own: it uses HAVING rather than
             // VALUES precisely because addColumnInClause strips the table alias in insert/values/update,
             // which silently produced an UNQUALIFIED column here — a scope condition that reads as the
             // outer table's column, which either fails to compile or, worse, does not.
-            String predicateSql = compileToScratchSqlText(condition, modelReader);
-            // A subquery in the condition builds its own SqlBuild, so its tables do not land here; only a
-            // dot path on the scoped entity does. See the javadoc above for the SQL this used to emit.
+            String conditionSql = compileToScratchSqlText(condition, modelReader);
             if (countJoins() != joinCountBefore)
-                throw new IllegalStateException(NAVIGATING_SCOPE_REFUSED + " (reached by a join)");
-            return predicateSql;
+                throw new IllegalStateException(NAVIGATING_SCOPE_REFUSED + (entry == FromEntry.ROOT ? " (at the select root)" : " (reached by a join)"));
+            return conditionSql;
         } finally {
             context.exitScopeCondition(previousScopeRow);
             setCompilingClass(previousClass);
@@ -772,7 +843,7 @@ public final class SqlBuild {
     }
 
     /**
-     * Refused at BOTH injection points, in one wording so a single log filter catches either. The suffix
+     * Refused wherever a scope condition is injected - a select root and a join - in one wording so a single log filter catches either. The suffix
      * says which point refused it; the sentence that matters is the same.
      */
     public static final String NAVIGATING_SCOPE_REFUSED =
@@ -782,11 +853,8 @@ public final class SqlBuild {
     /**
      * Joins registered on THIS build, across every table alias. No streams: this compiles to JavaScript.
      *
-     * <p>Public for the same reason {@code ClientReadScope.conditionFor} is — the two injection points are
-     * in different packages, the join one here and the select root in {@code ...sqlcompiler} — and not part
-     * of the surface anyone outside the compiler should call.
      */
-    public int countJoins() {
+    private int countJoins() {
         int count = 0;
         for (Map<Join, Join> tableJoins : joins.values())
             count += tableJoins.size();
