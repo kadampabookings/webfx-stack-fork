@@ -28,7 +28,8 @@ Where a comment gave no date, the entry gives none.
 | H-12 | Joins are emitted in registration order | `SqlBuild.addJoinCondition2` |
 | H-13 | A CTE body does not hold its id column twice | `ExpressionSqlCompiler.buildSelect` |
 | H-14 | A subquery or CTE body may be a union; every branch is built as a select of its own | `ExpressionSqlCompiler.buildSubquery`, `compileUnion`; `SelectExpression.getQuery` |
-| H-15 | `x not in …` parses, as `not (x in …)` - no new term | `ExpressionParser.cup` |
+| H-15 | `x not in …` parses; a `NotIn` term that is not an `In` | `ExpressionParser.cup`, `NotIn`, `BooleanExpressionSqlCompiler` |
+| H-16 | A select of a CTE is scoped in the body only; a path from a CTE's row starts on the table's own columns | `SqlBuild.admitRoot`, `addJoinCondition`; `ExpressionSqlCompiler.tableColumnsOf` |
 
 ---
 
@@ -289,19 +290,63 @@ the way to write it was `!(x in (…))`. Six read-scope probes written with `not
 staging for that reason alone.
 
 It now parses, for every right side `in` takes: a parameter, a list, a subquery, a union subquery, and
-a server term supplying several values. The grammar builds `Not(In(left, right))` - the two terms
-`!(x in …)` always built - so there is no `NotIn` term, and nothing that walks a statement (the read
-tier, the scope rules, the column walk, the two interceptors) meets anything it has not met before. The
-SQL is `not (x in (…))`, and `not (x=any($n))` for a bare array parameter. `InBuilder` still refuses a
-bare right term that is not an array-valued server term, so `id not in organization` is a parse error
-as `id in organization` is.
+a server term supplying several values. The SQL reads as the DQL does: `x not in (…)`, and
+`x<>all($n)` for a bare array parameter (where `in` gives `x=any($n)`). `NotInBuilder` refuses what
+`InBuilder` refuses, so `id not in organization` is a parse error as `id in organization` is.
+
+**Rule.** `NotIn` is a term of its own and does not extend `In`. Two interceptors ask `instanceof In`
+to learn that a condition bounds the rows it matches (`DqlClientReadShaper`, and `bindsAnyRows` in the
+submit interceptor, which is what tells a bounded `delete … where id in (1, 2)` from an unbounded one);
+`id not in (1, 2)` bounds nothing and must not answer yes. Its operands are walked like those of any
+binary term, so a subquery under it is tier-checked, scoped and column-checked as under `in`.
+
+A first version built `Not(In(…))` and emitted `not (x in (…))` (`a9b943d9`); the term was added so the
+SQL stays close to the statement.
 
 **The null trap is SQL's, unchanged.** `x not in (select y …)` is true for no row at all once the
-subquery returns a single null `y`, and null for a row whose `x` is null. `not (x in …)` and SQL's
-`NOT IN` mean the same, so the spelling does not help: filter the nulls in the subquery
+subquery returns a single null `y`, and null for a row whose `x` is null: filter the nulls in the subquery
 (`where y!=null`), or write `!exists(…)`. A scope rule added to the subquery removes rows from it,
 which makes `not in` true for MORE outer rows - the outer select carries its own scope, so those are
 still only rows the caller may read.
 
 **Pinned by** `ClientReadTierCheck`, `ParameterNumberingCheck`, `ClientReadScopeCheck`; and, on the real
 model, ten statements in `scripts/checks/dql-sql-corpus`.
+
+## H-16 A select of a CTE was scoped twice, and the second time on columns it does not have (2026-12-07)
+
+**From a staging probe.** A member ran
+`with a as (select id from Attendance where …) select count(1) as n from a` and Postgres answered
+`column t1.document_line_id does not exist` (42703).
+
+A CTE named after a comma (`from Document d, a`) entered the FROM clause as a `CTE_REFERENCE`, which
+asks nothing. A CTE that the select is OF (`from a`) entered as a `ROOT`, with the class of the CTE's
+body: so Attendance's rule was compiled against the CTE's row, which holds what the body selected -
+`id`. It failed closed, for every scoped caller and every such statement, unless the body happened to
+select the rule's columns - and then the rule ran twice.
+
+**Rule.** A select of a CTE admits its root as the `CTE_REFERENCE` it is. The rows are the body's, and
+the body is a select of the table, admitted as a `ROOT`: tier-checked and scoped there, once.
+
+**What that rests on, and what was missing.** A join is not tier-checked, and a class reached only
+through its owner has no rule of its own: the foreign key of a row the caller may read is the
+authorization. A CTE's row carries no such guarantee. Its body may name any value after a foreign-key
+column - `with a as (select id, 5 as cart_id from Document) select cart.uuid from a` compiled to
+`left join cart j2 on j2.id=t1.cart_id`, the cart the caller chose - and a union body can put one
+there by position under a name its first branch took from the table. The second scoping did not stop
+this: the caller only had to select the rule's own column beside the made-up one. A joined class with a
+rule of its own (Person) was still narrowed in the join's ON; one without was not.
+
+**Rule.** For a scoped caller, a path from a CTE's row may start only on a column the body selected
+from the table as it stands (`tableColumnsOf`): the body is one select, of a table, ungrouped, and the
+column is a persistent field of the selected row under no alias. Nothing qualifies in a union body, in
+a body that reads another CTE, or under a name the body also gives to an `as` column. Everything else
+is refused when the join is registered, with a message that says to follow the path inside the body.
+Narrow on purpose: a column left out costs a refused path; a column let in is a join on a value the
+caller wrote. A statement with no scope token is untouched.
+
+**Not changed.** A path from a LATERAL subquery's row (`x.cart.uuid`) compiles to a column of a join
+that is never added to the FROM clause, and Postgres refuses it - closed, but by accident.
+
+**Pinned by** `scripts/checks/account-read-scope` (the select of a CTE for a member and a guest; eight
+made-up-column shapes for a member, a guest and a back-office caller) and eight statements in
+`scripts/checks/dql-sql-corpus`. Not by the mock checks in this module: their model cannot read a CTE.

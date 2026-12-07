@@ -2182,7 +2182,7 @@ class CUP$JavaCupExpressionParser$actions {
 		int rightleft = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()).left;
 		int rightright = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()).right;
 		ExpressionBuilder right = (ExpressionBuilder)((java_cup.runtime.Symbol) CUP$JavaCupExpressionParser$stack.peek()).value;
-		 RESULT = new NotBuilder(new InBuilder(left, right)); 
+		 RESULT = new NotInBuilder(left, right); 
               CUP$JavaCupExpressionParser$result = parser.getSymbolFactory().newSymbol("expr",30, ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-3)), ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()), RESULT);
             }
           return CUP$JavaCupExpressionParser$result;
@@ -2197,7 +2197,7 @@ class CUP$JavaCupExpressionParser$actions {
 		int rightleft = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()).left;
 		int rightright = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()).right;
 		ExpressionBuilder right = (ExpressionBuilder)((java_cup.runtime.Symbol) CUP$JavaCupExpressionParser$stack.peek()).value;
-		 RESULT = new NotBuilder(new InBuilder(left, right, true)); 
+		 RESULT = new NotInBuilder(left, right, true); 
               CUP$JavaCupExpressionParser$result = parser.getSymbolFactory().newSymbol("expr",30, ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-3)), ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()), RESULT);
             }
           return CUP$JavaCupExpressionParser$result;
@@ -2212,7 +2212,7 @@ class CUP$JavaCupExpressionParser$actions {
 		int rightleft = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).left;
 		int rightright = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).right;
 		ExpressionArrayBuilder right = (ExpressionArrayBuilder)((java_cup.runtime.Symbol) CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).value;
-		 RESULT = new NotBuilder(new InBuilder(left, right)); 
+		 RESULT = new NotInBuilder(left, right); 
               CUP$JavaCupExpressionParser$result = parser.getSymbolFactory().newSymbol("expr",30, ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-5)), ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()), RESULT);
             }
           return CUP$JavaCupExpressionParser$result;
@@ -2227,7 +2227,7 @@ class CUP$JavaCupExpressionParser$actions {
 		int selectleft = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).left;
 		int selectright = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).right;
 		SelectBuilder select = (SelectBuilder)((java_cup.runtime.Symbol) CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).value;
-		 RESULT = new NotBuilder(new InBuilder(left, new SelectExpressionBuilder(select))); 
+		 RESULT = new NotInBuilder(left, new SelectExpressionBuilder(select)); 
               CUP$JavaCupExpressionParser$result = parser.getSymbolFactory().newSymbol("expr",30, ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-5)), ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()), RESULT);
             }
           return CUP$JavaCupExpressionParser$result;
@@ -2242,7 +2242,7 @@ class CUP$JavaCupExpressionParser$actions {
 		int unionleft = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).left;
 		int unionright = ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).right;
 		UnionBuilder union = (UnionBuilder)((java_cup.runtime.Symbol) CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-1)).value;
-		 RESULT = new NotBuilder(new InBuilder(left, new SelectExpressionBuilder(union))); 
+		 RESULT = new NotInBuilder(left, new SelectExpressionBuilder(union)); 
               CUP$JavaCupExpressionParser$result = parser.getSymbolFactory().newSymbol("expr",30, ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.elementAt(CUP$JavaCupExpressionParser$top-5)), ((java_cup.runtime.Symbol)CUP$JavaCupExpressionParser$stack.peek()), RESULT);
             }
           return CUP$JavaCupExpressionParser$result;

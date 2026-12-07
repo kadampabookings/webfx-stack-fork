@@ -29,10 +29,16 @@ public final class InBuilder extends BinaryBooleanExpressionBuilder {
         // one identifier from another, so it accepts any of them and this rejects the rest - otherwise
         // `event in person` would quietly compile to a scalar `in <column>`, where before it was a parse
         // error, and the widening would cost every statement in the system the error it used to get.
-        if (bareRightTerm && !(right instanceof Call<?> call
-                && call.getFunction() instanceof ServerParameterFunction<?> spf && spf.isArrayValued()))
-            throw new IllegalArgumentException("'in' takes a parameter, a list, a subquery, or a server term"
-                + " supplying several values - not '" + right + "'");
+        if (bareRightTerm)
+            requireArrayValuedServerTerm("in", right);
         return new In(left, right);
+    }
+
+    /** Refuses a bare right term of {@code in} or {@code not in} that is not a server term supplying several values. */
+    static void requireArrayValuedServerTerm(String operator, Expression<?> right) {
+        if (!(right instanceof Call<?> call
+                && call.getFunction() instanceof ServerParameterFunction<?> spf && spf.isArrayValued()))
+            throw new IllegalArgumentException("'" + operator + "' takes a parameter, a list, a subquery, or a server term"
+                + " supplying several values - not '" + right + "'");
     }
 }

@@ -120,9 +120,8 @@ public class ClientReadTierCheck {
         checkCompiles("with no token a union subquery over a back-office class is untouched",
                       "select id from Event where id in (select id from Letter union select id from Letter where subject=$1)", null);
 
-        // NOT IN. `x not in (...)` is `not (x in (...))`, the two terms `!(x in (...))` always built - so its
-        // subquery is a select like any other and passes the same gate. Pinned because a `not in` operand
-        // that skipped the gate would answer, one probe at a time, what the class holds.
+        // NOT IN. Its subquery is a select like any other and passes the same gate. Pinned because a `not in`
+        // operand that skipped the gate would answer, one probe at a time, what the class holds.
         checkRefused ("a back-office class in a not-in subquery is refused, though the root is public",
                       "select id from Event where id not in (select id from Letter)", "anonymous");
         checkRefused ("and in a branch of a not-in union subquery",

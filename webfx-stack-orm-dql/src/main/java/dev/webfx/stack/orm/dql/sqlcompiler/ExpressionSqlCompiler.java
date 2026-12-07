@@ -105,7 +105,7 @@ public final class ExpressionSqlCompiler {
         registerTermCompilers(
                 new ExpressionArraySqlCompiler(),    // ExpressionArray
                 new BinaryExpressionSqlCompiler(),   // Divide, Minus, Multiply, Plus
-                new BooleanExpressionSqlCompiler(),  // And, Equals, GreaterThan, GreaterThanOrEquals, In, LessThan, LessThanOrEquals, Like, NotEquals, NotLike, Or, All, Any
+                new BooleanExpressionSqlCompiler(),  // And, Equals, GreaterThan, GreaterThanOrEquals, In, LessThan, LessThanOrEquals, Like, NotEquals, NotIn, NotLike, Or, All, Any
                 new AliasSqlCompiler(),              // Alias, ArgumentAlias
                 new CallSqlCompiler(),               // Call
                 new DotSqlCompiler(),                // Dot
@@ -142,6 +142,43 @@ public final class ExpressionSqlCompiler {
         declareCompilableSubclasses(Symbol.class, symbolSubclasses);
     }
 
+    /**
+     * The columns a CTE body returns that are the columns of the table it selects from, by SQL name: what a
+     * path may start from on the CTE's row (see SqlBuild.addJoinCondition).
+     *
+     * <p>Read from the statement and deliberately narrow - a column is the table's only when the body is ONE
+     * select, of a table, ungrouped, and the column is a persistent field of the selected row written as it
+     * stands. Nothing is the table's in a union (a branch fills a column by position, whatever the first
+     * branch named it), in a select of another CTE, or under a group by; and a name the body also gives to
+     * an 'as' column is nobody's. Narrow is the safe side: a column left out costs a refused path, which
+     * the author moves into the body.
+     */
+    private static java.util.Set<String> tableColumnsOf(Object cteBody, CompilerDomainModelReader modelReader) {
+        java.util.Set<String> columns = new java.util.HashSet<>();
+        if (!(cteBody instanceof Select))
+            return columns;
+        Select<?> select = (Select<?>) cteBody;
+        if (select.getDomainClassCteAlias() != null || select.getGroupBy() != null || select.getFields() == null)
+            return columns;
+        java.util.Set<String> aliases = new java.util.HashSet<>();
+        for (Expression<?> field : select.getFields().getExpressions()) {
+            if (field instanceof As)
+                aliases.add(((As<?>) field).getAlias().toLowerCase());
+            else if (field instanceof Symbol) {
+                Symbol<?> symbol = (Symbol<?>) field;
+                if (symbol.getExpression() != null) // a computed field, returned under its own name
+                    aliases.add(symbol.getName().toLowerCase());
+                else {
+                    String column = modelReader.getSymbolSqlColumnName(select.getDomainClass(), symbol);
+                    if (column != null)
+                        columns.add(column);
+                }
+            }
+        }
+        columns.removeIf(column -> aliases.contains(column.toLowerCase())); // Postgres folds an unquoted name
+        return columns;
+    }
+
     /*** The three reads ***/
 
     private static SqlCompiled compileWithSelect(WithSelect<?> withSelect, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
@@ -157,6 +194,7 @@ public final class ExpressionSqlCompiler {
             SqlCompiled cteCompiled = cte[1] instanceof Union
                     ? compileUnion((Union<?>) cte[1], context, ReadMode.SQL_ONLY, dbmsSyntax, true, modelReader)
                     : buildSelect((Select<?>) cte[1], context, ReadMode.SQL_ONLY, dbmsSyntax, null, null, true, modelReader).toSqlCompiled();
+            context.declareCteTableColumns(SqlBuild.cteSqlName(cteAlias), tableColumnsOf(cte[1], modelReader));
             // AS MATERIALIZED forces Postgres to compute the CTE once: PG12+ inlines
             // single-reference CTEs by default, re-executing the body inside any correlated
             // subquery that references it (which defeats a precomputation CTE entirely).

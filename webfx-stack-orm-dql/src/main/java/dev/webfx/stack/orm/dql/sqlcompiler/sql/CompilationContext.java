@@ -1,6 +1,8 @@
 package dev.webfx.stack.orm.dql.sqlcompiler.sql;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -46,6 +48,13 @@ public final class CompilationContext {
     private final Set<String> userAliases = new HashSet<>();
     /** Non-null exactly while a scope condition is being compiled: the row it filters. */
     private ScopeRow scopeRow;
+    /**
+     * For each CTE of the statement, by its SQL name: the columns its body returns that ARE the columns of
+     * the table it selects from - a field of the row selected as it stands, under no alias. Every other
+     * column of a CTE is whatever its body computed, under a name its author chose. See
+     * SqlBuild.addJoinCondition for the one question this answers. (History: H-16.)
+     */
+    private final Map<String, Set<String>> cteTableColumns = new HashMap<>();
 
     public CompilationContext(Object scopeToken, int positionalParameterCount) {
         this.scopeToken = scopeToken;
@@ -62,6 +71,16 @@ public final class CompilationContext {
 
     public Set<String> getUserAliases() {
         return userAliases;
+    }
+
+    public void declareCteTableColumns(String cteSqlName, Set<String> columns) {
+        cteTableColumns.put(cteSqlName, columns);
+    }
+
+    /** Whether this column of this CTE is the table's own column - false for a CTE that declared none. */
+    public boolean isCteTableColumn(String cteSqlName, String column) {
+        Set<String> columns = cteTableColumns.get(cteSqlName);
+        return columns != null && columns.contains(column);
     }
 
     /**
