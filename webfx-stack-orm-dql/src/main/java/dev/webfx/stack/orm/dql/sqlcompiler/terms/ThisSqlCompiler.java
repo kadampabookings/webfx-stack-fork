@@ -1,5 +1,6 @@
 package dev.webfx.stack.orm.dql.sqlcompiler.terms;
 
+import dev.webfx.stack.orm.dql.sqlcompiler.sql.CompilationContext;
 import dev.webfx.stack.orm.expression.terms.This;
 
 /**
@@ -32,8 +33,9 @@ public final class ThisSqlCompiler extends AbstractTermSqlCompiler<This> {
 
     @Override
     public void compileExpressionToSql(This e, Options o) {
-        Object scopeRowClass = o.build.getScopeRowDomainClass();
-        String scopeRowAlias = o.build.getScopeRowAlias();
+        CompilationContext.ScopeRow scopeRow = o.build.getContext().getScopeRow();
+        Object scopeRowClass = scopeRow == null ? null : scopeRow.getDomainClass();
+        String scopeRowAlias = scopeRow == null ? null : scopeRow.getSqlAlias();
         if (scopeRowClass == null || scopeRowAlias == null)
             throw new IllegalArgumentException("'this' means the row a data scope condition is filtering,"
                 + " so it is only compilable inside such a condition - there is no row for it to stand for here");

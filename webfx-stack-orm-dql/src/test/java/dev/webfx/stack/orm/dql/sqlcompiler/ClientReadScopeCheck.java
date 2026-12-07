@@ -196,7 +196,7 @@ public class ClientReadScopeCheck {
 
         // THE ROOT POINT DOES NOT, AND THIS CHECK FAILS UNTIL IT DOES. It appends the condition with the
         // separator " and " and nothing else (ExpressionSqlCompiler, the compileExpression call after
-        // setScopeRow), so a rule with a top-level `or` is mis-grouped: `where <caller's filter> and A or B`
+        // CompilationContext.enterScopeCondition), so a rule with a top-level `or` is mis-grouped: `where <caller's filter> and A or B`
         // is read by SQL as `(<caller's filter> and A) or B`, and every row satisfying B comes back whether
         // or not it satisfied the caller. Not a disclosure for THIS rule - both arms are ownership - but the
         // caller's own query silently stops meaning what it says, and on the back-office document rule
@@ -327,6 +327,31 @@ public class ClientReadScopeCheck {
                 : null);
         checkRefused("a dot-path alias cannot take the name of the select's own alias",
               "select id from Document d where d.[person as d].email=$1", 5);
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
+        // A LATERAL SUBQUERY HAS NO PARENT BUILD, so nothing it shares with the rest of its statement comes
+        // through the parent chain: it comes through the statement's CompilationContext (2026-12-07).
+        // The aliases the statement's author wrote are one of those things. Kept per root build before, so
+        // the lateral below numbered its own table t1 under the outer t1 and shadowed it.
+        check("a lateral's generated alias avoids an alias written outside it",
+              "select id from Document t1, lateral (select count(id) as n from Document where event=$1) x where organization=$2", null,
+              "select t1.id, t1.id from document as t1 cross join lateral (select count(t2.id) as n from document as t2 where t2.event=$1) as x where t1.organization=$2");
+        // The scope condition being compiled is NOT one of them. A lateral inside a rule is scoped like any
+        // select, and 'this' is refused in it: it numbers its tables from t1 again, so a 'this' emitting the
+        // scoped row's alias t1 would name the lateral's own table (measured: `t1.person_id=t1.id`).
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("id in (select person from Document dd, lateral (select count(id) as n from Document where ref='a') x)", domainClass, model())
+                : ExpressionParser.parseExpression("organization=" + scopeToken, domainClass, model()));
+        check("a lateral inside a scope rule is itself scoped",
+              "select id from Person where email=$1", 5,
+              "select t1.id, t1.id from person as t1 where (t1.email=$1) and (t1.id in (select dd.person_id from document as dd cross join lateral (select count(t1.id) as n from document as t1 where (t1.\"ref\"='a') and (t1.organization=5)) as x))");
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("id in (select person from Document dd, lateral (select count(id) as n from Document where person=this) x)", domainClass, model())
+                : null);
+        checkRefused("and 'this' is refused in it, rather than naming the lateral's own table",
+              "select id from Person where email=$1", 5);
         ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
 
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");

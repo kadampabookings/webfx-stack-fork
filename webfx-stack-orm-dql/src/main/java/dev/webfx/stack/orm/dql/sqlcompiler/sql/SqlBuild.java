@@ -65,72 +65,33 @@ public final class SqlBuild {
      */
     private final Set<String> generatedAliases = new HashSet<>();
     private final Set<String> joinAliases = new HashSet<>();
-    /**
-     * Every alias a caller WROTE anywhere in the statement, held on the root and reached through
-     * {@link #getTopParent()}. A generated alias avoids all of them - see {@link #generateAlias}.
-     */
-    private Set<String> statementUserAliases;
     private final HashMap<String, QueryColumnToEntityFieldMapping> fullColumnNameToColumnMappings = new HashMap<>(); // tableAlias.columnName => columnMapping
     //private int fromTablesCount;
     /**
-     * The statement's named parameters, in slot order. Only the ROOT build's list is used (children read it
-     * through {@link #getParameterNames()}), and a root compiled as part of a larger statement -- a CTE body,
-     * a union branch, a lateral subquery -- {@link #joinStatementParameters joins} that statement's list
-     * rather than keeping its own. See that method for what went wrong when each root kept its own.
+     * What belongs to the statement rather than to this select: its scope token, its parameter slots, the
+     * aliases its author wrote, the scope condition being compiled. The same object for every build of the
+     * statement - a child takes its parent's, and a build with no parent (the main select, a CTE body, a
+     * union branch, a lateral subquery) is handed it. See {@link CompilationContext}.
      */
-    private List<String> parameterNames;
-    /**
-     * How many unnamed {@code ?} the statement has been given a slot for so far. One counter for the whole
-     * statement, for the reason there is one list of names: it is held on the root, and a root compiled as
-     * part of a larger statement joins that statement's counter ({@link #joinStatementParameters}). An array
-     * only so that it can be shared.
-     */
-    private int[] anonymousParameterCount = new int[1];
-    /**
-     * The highest {@code $n} emitted so far, statement-wide like the two above. It exists to be compared with
-     * {@link #namedParameterOffset}, which is computed BEFORE compilation by walking the statement for its
-     * {@code $n}: a walk that misses one yields an offset that is too low, and then a name is given the slot
-     * of a {@code $n} - silently. See {@link #refuseSlotCollision}.
-     */
-    private int[] maxPositionalParameterEmitted = new int[1];
-    /**
-     * How many parameter slots the CLIENT's own {@code $n} references already occupy, so that the names
-     * allocated below them start after the last one instead of colliding with it. Held on the root build and
-     * reached through {@link #getTopParent()}, because one statement is one parameter list however many
-     * subqueries and union branches it has.
-     */
-    private int namedParameterOffset;
-    /**
-     * Which data scope this statement is being compiled for. Held on the root and reached through
-     * {@link #getTopParent()}, so a subquery is compiled under the same scope as the select containing it.
-     */
-    private Object scopeToken;
-    /**
-     * The row a data scope condition is filtering, while one is being compiled: the domain class it was
-     * parsed against and the alias it is being applied at. Held on the root and reached through
-     * {@link #getTopParent()}, because a subquery inside the condition is compiled by a CHILD build whose
-     * compiling class is the subquery's own entity - so {@code this} has to reach past it to here. Null
-     * outside a scope condition, which is what makes {@code this} refuse to compile there.
-     */
-    private Object scopeRowDomainClass;
-    private String scopeRowAlias;
-    /**
-     * Whether a data scope condition is currently being compiled. No scope inside a scope: a condition is
-     * server-authored and already says exactly what it means, so the entities its subqueries and joins name
-     * are not scoped a second time - which also makes a cyclic set of conditions (person reaching document
-     * reaching person) terminate instead of recursing.
-     */
-    private boolean compilingScopeCondition;
+    private final CompilationContext context;
 
-    public SqlBuild(SqlBuild parent, Object selectDomainClass, String tableAlias, SqlClause clause, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
+    /**
+     * @param parent  the build of the select this one is a subquery of, or null
+     * @param context the statement's context: required when there is no parent; with one, null or the parent's
+     */
+    public SqlBuild(SqlBuild parent, CompilationContext context, Object selectDomainClass, String tableAlias, SqlClause clause, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
         this.parent = parent;
+        this.context = parent != null ? parent.context : context;
+        if (this.context == null)
+            throw new IllegalArgumentException("A build with no parent must be given the statement's CompilationContext");
+        if (context != null && context != this.context)
+            throw new IllegalArgumentException("A subquery is compiled with its parent's CompilationContext, not one of its own");
         this.compilingClass = this.selectDomainClass = selectDomainClass;
         String tableName = modelReader.getDomainClassSqlTableName(selectDomainClass);
         this.compilingTableAlias = this.tableAlias = tableAlias == null ? generateAlias(false) : declareUserAlias(tableAlias);
         tableAliases.put(this.tableAlias, tableName);
         orderedAliases.add(this.tableAlias);
         this.dbmsSyntax = dbmsSyntax;
-        this.parameterNames = parent == null ? new ArrayList<>() : null; // children use the root's
         prepareAppend(clause, ""); // just for marking the clause
     }
 
@@ -142,137 +103,24 @@ public final class SqlBuild {
         return dbmsSyntax;
     }
 
+    public CompilationContext getContext() {
+        return context;
+    }
+
     public List<String> getParameterNames() {
-        return getTopParent().parameterNames;
-    }
-
-    /**
-     * Makes this ROOT build number its named parameters in the statement's shared list.
-     *
-     * <p>One SQL statement has one parameter list, however many roots it is compiled from. Until 2026-12-06
-     * each root (a CTE body, the main select, each union branch) allocated named parameters in a list of its
-     * own, all starting at the same slot, and the lists were merged afterwards in first-seen order. So
-     * {@code with c as (select id from Conversation) select … from Person} under a member's scope emitted
-     * {@code viewer_person_id=$1} in the CTE AND {@code frontend_account_id=$1} in the main select, while the
-     * merged names bound {@code $1} to the caller's PERSON id: the Person scope compared account ids against
-     * a person id and returned the people of whichever account had that number. A full-select lateral was
-     * worse — its names were discarded entirely. Sharing the list gives each name one slot everywhere.
-     */
-    public void joinStatementParameters(List<String> statementParameterNames, int[] statementAnonymousParameterCount, int[] statementMaxPositionalParameterEmitted) {
-        if (parent != null || !parameterNames.isEmpty() || anonymousParameterCount[0] != 0 || maxPositionalParameterEmitted[0] != 0)
-            throw new IllegalStateException("Only a root build that has allocated no parameter yet can join a statement's parameter list");
-        parameterNames = statementParameterNames;
-        // The unnamed `?` are counted statement-wide too. Each root used to count its own from 1, so
-        // `select ... where a=? union select ... where b=?` emitted $1 in both branches for two values.
-        anonymousParameterCount = statementAnonymousParameterCount;
-        maxPositionalParameterEmitted = statementMaxPositionalParameterEmitted;
-    }
-
-    /** Called for every {@code $n} emitted, so that one the offset did not account for is caught. */
-    public void notePositionalParameter(int index) {
-        SqlBuild root = getTopParent();
-        if (index > root.maxPositionalParameterEmitted[0])
-            root.maxPositionalParameterEmitted[0] = index;
-        root.refuseSlotCollision();
-    }
-
-    /**
-     * The check behind {@link #maxPositionalParameterEmitted}: no slot handed to a name or to an unnamed
-     * {@code ?} may be one a {@code $n} uses. It holds whenever the offset is right, so this never fires on a
-     * correct compiler - it is what turns "the walk for $n missed a place a parameter can sit" from two
-     * values in one slot into a refusal. Four such places were found on 2026-12-07 (inside a function call,
-     * under an {@code as}, in an aggregate's order by, in a lateral nested in a subquery), where
-     * {@code lower(ref)=lower($1) and ref=?r} emitted $1 twice.
-     */
-    private void refuseSlotCollision() {
-        if (maxPositionalParameterEmitted[0] > namedParameterOffset && (!parameterNames.isEmpty() || anonymousParameterCount[0] > 0))
-            throw new IllegalStateException("Parameter $" + maxPositionalParameterEmitted[0] + " was not counted when this statement's"
-                + " parameters were numbered (" + namedParameterOffset + " counted), so a named parameter would share its slot");
-    }
-
-    /**
-     * Said when one statement holds both an unnamed {@code ?} and a named parameter (or a server term, which
-     * is bound as one). The two were numbered by separate counters over the same slots, so
-     * {@code event=? and ref=?r} emitted {@code $1} for both and one value was bound in place of the other.
-     * Refused rather than renumbered: where the names go depends on how many {@code ?} the statement holds,
-     * which is only known once all of it is compiled, and {@code ?} is deprecated in favour of {@code $n} -
-     * which does mix with names, and is numbered ahead of them.
-     */
-    public static final String MIXED_PARAMETERS_REFUSED =
-        "A statement cannot use both unnamed '?' parameters and named parameters (or server-supplied terms):"
-        + " write the unnamed ones as $1, $2, ... instead";
-
-    /**
-     * The slot of a named parameter (or server term): the one it already has in this statement, or the next
-     * one. THE one place a name is given a slot - names are numbered after the caller's own {@code $n}.
-     */
-    public int allocateNamedParameterSlot(String name) {
-        SqlBuild root = getTopParent();
-        if (root.anonymousParameterCount[0] > 0)
-            throw new IllegalArgumentException(MIXED_PARAMETERS_REFUSED);
-        int index = root.parameterNames.indexOf(name); // reusing the slot if the name has been used before
-        if (index < 0) {
-            root.parameterNames.add(name);
-            index = root.parameterNames.size() - 1;
-        }
-        root.refuseSlotCollision();
-        return root.namedParameterOffset + index + 1;
-    }
-
-    /** The slot of the next unnamed {@code ?}: they are numbered in the order they are compiled. */
-    public int allocateAnonymousParameterSlot() {
-        SqlBuild root = getTopParent();
-        if (!root.parameterNames.isEmpty())
-            throw new IllegalArgumentException(MIXED_PARAMETERS_REFUSED);
-        int slot = root.namedParameterOffset + ++root.anonymousParameterCount[0];
-        root.refuseSlotCollision();
-        return slot;
+        return context.getParameters().getNames();
     }
 
     public boolean hasParent() {
         return parent != null;
     }
 
-    private SqlBuild getTopParent() {
-        return parent == null ? this : parent.getTopParent();
-    }
-
-    public void setNamedParameterOffset(int namedParameterOffset) {
-        getTopParent().namedParameterOffset = namedParameterOffset;
-    }
-
-    public int getNamedParameterOffset() {
-        return getTopParent().namedParameterOffset;
-    }
-
-    public void setScopeToken(Object scopeToken) {
-        getTopParent().scopeToken = scopeToken;
-    }
-
     public Object getScopeToken() {
-        return getTopParent().scopeToken;
-    }
-
-    public void setScopeRow(Object scopeRowDomainClass, String scopeRowAlias) {
-        SqlBuild root = getTopParent();
-        root.scopeRowDomainClass = scopeRowDomainClass;
-        root.scopeRowAlias = scopeRowAlias;
-    }
-
-    public Object getScopeRowDomainClass() {
-        return getTopParent().scopeRowDomainClass;
-    }
-
-    public String getScopeRowAlias() {
-        return getTopParent().scopeRowAlias;
-    }
-
-    public void setCompilingScopeCondition(boolean compilingScopeCondition) {
-        getTopParent().compilingScopeCondition = compilingScopeCondition;
+        return context.getScopeToken();
     }
 
     public boolean isCompilingScopeCondition() {
-        return getTopParent().compilingScopeCondition;
+        return context.isCompilingScopeCondition();
     }
 
     public void setAutoGeneratedKeyColumnNames(String[] autoGeneratedKeyColumnNames) {
@@ -313,7 +161,7 @@ public final class SqlBuild {
                 nonIdColumnMappings[i - 1] = columnMappings.get(i);
             queryMapping = new QueryRowToEntityMapping(0, selectDomainClass, nonIdColumnMappings);
         }
-        return new SqlCompiled(toSql(), toCountSql(), getParameterNames(), isQuery, autoGeneratedKeyColumnNames, queryMapping, sqlUncompilableCondition, cacheable, getNamedParameterOffset());
+        return new SqlCompiled(toSql(), toCountSql(), getParameterNames(), isQuery, autoGeneratedKeyColumnNames, queryMapping, sqlUncompilableCondition, cacheable, context.getParameters().getPositionalCount());
     }
 
     public String toSql() {
@@ -498,20 +346,13 @@ public final class SqlBuild {
                || logicalAliases != null && logicalAliases.containsKey(alias);
     }
 
-    private Set<String> getStatementUserAliases() {
-        SqlBuild root = getTopParent();
-        if (root.statementUserAliases == null)
-            root.statementUserAliases = new HashSet<>();
-        return root.statementUserAliases;
-    }
-
     /** A new SQL alias for this build - see rule 1 above. The caller registers it in the FROM. */
     private String generateAlias(boolean join) {
         char c = join ? 'j' : 't';
         StringBuilder prefix = new StringBuilder();
         for (SqlBuild b = this; b != null; b = b.parent)
             prefix.append(c);
-        Set<String> userAliases = getStatementUserAliases();
+        Set<String> userAliases = context.getUserAliases();
         String alias;
         // Starts where it always did, so a statement with nothing to avoid compiles to the SQL it always has.
         for (int n = tableAliases.size() + 1; ; n++) {
@@ -539,7 +380,7 @@ public final class SqlBuild {
         boolean inScopeCondition = isCompilingScopeCondition();
         for (SqlBuild b = this; !rename && b != null; b = b.parent)
             rename = b.generatedAliases.contains(userAlias) || inScopeCondition && b.declaresAlias(userAlias);
-        getStatementUserAliases().add(userAlias);
+        context.getUserAliases().add(userAlias);
         if (!rename)
             return userAlias;
         String sqlAlias = generateAlias(false);
@@ -706,8 +547,15 @@ public final class SqlBuild {
             alias = declareUserAlias(alias);
         if (subquery.getDomainClass() != null) {
             // Full select with FROM clause
-            SqlCompiled compiled = dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileSelect(subquery, dbmsSyntax, false, false, modelReader);
-            lateralSqlMap.put(alias, compiled.getSql());
+            // Part of this statement, so compiled with its context - but not as part of a scope condition
+            // being compiled, should there be one: see CompilationContext.suspendScopeCondition.
+            CompilationContext.ScopeRow suspended = context.suspendScopeCondition();
+            try {
+                SqlCompiled compiled = dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileSelect(subquery, context, dbmsSyntax, false, false, false, modelReader);
+                lateralSqlMap.put(alias, compiled.getSql());
+            } finally {
+                context.exitScopeCondition(suspended);
+            }
         } else if (subquery.getFields() != null) {
             // Scalar select (no FROM) — compile just the field expressions using the parent's context.
             StringBuilder lateralSb = new StringBuilder("select ");
@@ -847,7 +695,7 @@ public final class SqlBuild {
                 for (SqlBuild b = this; b != null; b = b.parent)
                     if (b.declaresAlias(table2Alias))
                         throw new IllegalArgumentException("Alias '" + table2Alias + "' is already in use in this statement, so it cannot also name a join - choose another name");
-                getStatementUserAliases().add(table2Alias);
+                context.getUserAliases().add(table2Alias);
             }
             recordLogicalAlias(table2Alias, join.table2Alias);
             return table2Alias;
@@ -898,18 +746,14 @@ public final class SqlBuild {
         int joinCountBefore = countJoins();
         Object previousClass = getCompilingClass();
         String previousAlias = getCompilingTableAlias();
-        Object previousScopeRowClass = getScopeRowDomainClass();
-        String previousScopeRowAlias = getScopeRowAlias();
-        boolean wasCompilingScopeCondition = isCompilingScopeCondition();
+        // Same recording as at the select injection point: the joined row is what 'this' stands for in a
+        // condition compiled here, and a subquery of that condition gets a build of its own.
+        CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(table2DomainClass, table2Alias);
         try {
             // The predicate was parsed against the JOINED entity, so it is compiled as that entity, at the
             // join's own alias — otherwise its columns resolve against whatever select we happen to be in.
             setCompilingClass(table2DomainClass);
             setCompilingTableAlias(table2Alias);
-            // Same recording as at the select injection point: the joined row is what 'this' stands for in
-            // a condition compiled here, and a subquery of that condition gets a build of its own.
-            setScopeRow(table2DomainClass, table2Alias);
-            setCompilingScopeCondition(true);
             // compileToScratchSqlText and not a scratch clause of our own: it uses HAVING rather than
             // VALUES precisely because addColumnInClause strips the table alias in insert/values/update,
             // which silently produced an UNQUALIFIED column here — a scope condition that reads as the
@@ -921,8 +765,7 @@ public final class SqlBuild {
                 throw new IllegalStateException(NAVIGATING_SCOPE_REFUSED + " (reached by a join)");
             return predicateSql;
         } finally {
-            setCompilingScopeCondition(wasCompilingScopeCondition);
-            setScopeRow(previousScopeRowClass, previousScopeRowAlias);
+            context.exitScopeCondition(previousScopeRow);
             setCompilingClass(previousClass);
             setCompilingTableAlias(previousAlias);
         }

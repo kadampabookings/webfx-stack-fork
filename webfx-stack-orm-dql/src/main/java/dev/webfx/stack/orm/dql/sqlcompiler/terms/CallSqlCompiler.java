@@ -47,7 +47,7 @@ public final class CallSqlCompiler extends AbstractTermSqlCompiler<Call<?>> {
                 // literal would serve the first caller's identity to the second. Numbered like any other
                 // name — above the caller's own $n — so the value is appended at execution.
                 String parameterName = ((ServerParameterFunction<?>) f).getParameterName();
-                int index = o.build.allocateNamedParameterSlot(parameterName);
+                int index = o.build.getContext().getParameters().allocateNamed(parameterName);
                 o.build.addColumnInClause(null, o.build.getDbmsSyntax().generateParameterToken(index), null, null, o.clause, o.separator, false, false, o.generateQueryMapping);
             } else {
                 StringBuilder sb;

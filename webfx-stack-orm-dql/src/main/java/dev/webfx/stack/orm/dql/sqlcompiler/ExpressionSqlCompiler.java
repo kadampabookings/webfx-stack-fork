@@ -4,6 +4,7 @@ import dev.webfx.stack.orm.expression.Expression;
 import dev.webfx.stack.orm.expression.CollectOptions;
 import dev.webfx.stack.orm.expression.terms.ParameterReference;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
+import dev.webfx.stack.orm.dql.sqlcompiler.sql.CompilationContext;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlBuild;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlClause;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlCompiled;
@@ -22,63 +23,33 @@ import java.util.Map;
  */
 public final class ExpressionSqlCompiler {
 
-    /**
-     * The scope the current compilation is for.
+    /*
+     * HOW A STATEMENT IS COMPILED
      *
-     * <p>Held for the duration of one compile rather than threaded through every entry point: compileSelect,
-     * compileUnion, compileWithSelect and buildSelect are called from several modules, and widening all of
-     * them would change signatures no caller of this feature uses. Compilation is synchronous and does not
-     * escape the thread - the result is cached and reused, the compiling is not - so the value is set
-     * immediately before and cleared immediately after, in a finally.
-     */
-    private static final ThreadLocal<Object> COMPILING_SCOPE_TOKEN = new ThreadLocal<>();
-
-    /**
-     * The parameter list of the select statement being compiled on this thread, shared by every ROOT build it
-     * is compiled from: CTE bodies, the main select, union branches and full-select lateral subqueries. Each of
-     * those is a build with no parent, and each used to number its named parameters in a list of its own from
-     * the same slot -- so two different caller values could both be emitted as {@code $1} and then bound to
-     * whichever name the merge saw first. See {@link SqlBuild#joinStatementParameters}.
+     * Every public compileXxx below is an ENTRY POINT: it creates the statement's CompilationContext (scope
+     * token + parameter slots, see that class) and hands it to the private method of the same name, which
+     * does the work. Everything the statement is compiled from - CTE bodies, union branches, subqueries,
+     * lateral subqueries - is then compiled with THAT context, passed explicitly. Nothing is remembered
+     * between calls and nothing is read off the thread.
      *
-     * <p>Opened by the outermost select entry point and closed in a finally; a root compiled while one is open
-     * joins it instead of opening its own. Thread-local for the reason {@link #COMPILING_SCOPE_TOKEN} is:
-     * compilation is synchronous and does not leave the thread.
+     * So: an entry point is the only place a context is created; a private method never creates one; and a
+     * part of a statement is never compiled through an entry point (it would get a parameter list of its
+     * own, and no scope).
      */
-    private static final ThreadLocal<StatementParameters> STATEMENT_PARAMETERS = new ThreadLocal<>();
 
-    private static final class StatementParameters {
-        final List<String> names = new ArrayList<>();
-        final int[] anonymousCount = new int[1]; // the unnamed `?` given a slot so far, statement-wide as well
-        final int[] maxPositionalEmitted = new int[1]; // see SqlBuild.refuseSlotCollision
-        final int positionalCount;
-        StatementParameters(int positionalCount) { this.positionalCount = positionalCount; }
-    }
-
-    /** Runs a statement's compilation inside the statement's shared parameter list, opening it if none is open. */
-    private static <T> T inStatement(int positionalCount, java.util.function.Supplier<T> compilation) {
-        if (STATEMENT_PARAMETERS.get() != null)
-            return compilation.get(); // a root inside a statement already being compiled: join it
-        STATEMENT_PARAMETERS.set(new StatementParameters(positionalCount));
-        try {
-            return compilation.get();
-        } finally {
-            STATEMENT_PARAMETERS.remove();
-        }
-    }
-
-    /** Compiles {@code statement} under {@code scopeToken}, with the scope conditions of that scope added. */
+    /** Compiles {@code statement}, a read, under {@code scopeToken}: with that scope's conditions added. */
     public static SqlCompiled compileForScope(DqlStatement statement, Object scopeToken, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
-        Object previous = COMPILING_SCOPE_TOKEN.get();
-        COMPILING_SCOPE_TOKEN.set(scopeToken);
-        try {
-            if (statement instanceof WithSelect)
-                return compileWithSelect((WithSelect<?>) statement, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
-            if (statement instanceof Union)
-                return compileUnion((Union<?>) statement, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
-            return compileSelect((Select<?>) statement, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
-        } finally {
-            COMPILING_SCOPE_TOKEN.set(previous);
-        }
+        CompilationContext context = newContext(statement, scopeToken);
+        if (statement instanceof WithSelect)
+            return compileWithSelect((WithSelect<?>) statement, context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
+        if (statement instanceof Union)
+            return compileUnion((Union<?>) statement, context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
+        return compileSelect((Select<?>) statement, context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
+    }
+
+    /** The context of a statement about to be compiled as a whole. Called by entry points only. */
+    private static CompilationContext newContext(DqlStatement<?> statement, Object scopeToken) {
+        return new CompilationContext(scopeToken, positionalParameterCount(statement));
     }
 
     private static final Map<Class<? extends Expression>, AbstractTermSqlCompiler<?>> termCompilers = new HashMap<>();
@@ -147,16 +118,10 @@ public final class ExpressionSqlCompiler {
     }
 
     public static SqlCompiled compileWithSelect(WithSelect withSelect, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
-        // As for a union: the CTE bodies and the main select are one statement with one parameter list.
-        List<Select<?>> allSelects = new ArrayList<>();
-        for (Object cteEntry : withSelect.getCtes())
-            allSelects.add((Select<?>) ((Object[]) cteEntry)[1]);
-        allSelects.add(withSelect.getMainSelect());
-        int positionalCount = maxPositionalParameterIndex(allSelects);
-        return inStatement(positionalCount, () -> compileWithSelectBody(withSelect, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount));
+        return compileWithSelect(withSelect, newContext(withSelect, null), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
     }
 
-    private static SqlCompiled compileWithSelectBody(WithSelect withSelect, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, int positionalCount) {
+    private static SqlCompiled compileWithSelect(WithSelect<?> withSelect, CompilationContext context, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
         // Compile each CTE and build the WITH prefix
         StringBuilder withPrefix = new StringBuilder("with ");
         boolean first = true;
@@ -165,7 +130,7 @@ public final class ExpressionSqlCompiler {
             if (!first) withPrefix.append(", ");
             String cteAlias = (String) cte[0];
             Select<?> cteSelect = (Select<?>) cte[1];
-            SqlCompiled cteCompiled = compileSelect(cteSelect, dbmsSyntax, false, false, false, modelReader, positionalCount);
+            SqlCompiled cteCompiled = compileSelect(cteSelect, context, dbmsSyntax, false, false, false, modelReader);
             // AS MATERIALIZED forces Postgres to compute the CTE once: PG12+ inlines
             // single-reference CTEs by default, re-executing the body inside any correlated
             // subquery that references it (which defeats a precomputation CTE entirely).
@@ -174,12 +139,12 @@ public final class ExpressionSqlCompiler {
         }
         withPrefix.append(' ');
         // Compile the main select with the same flags as a regular select
-        SqlCompiled mainCompiled = compileSelect(withSelect.getMainSelect(), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount);
-        // Every root joined the statement's one parameter list, so the main select's list IS the statement's:
-        // nothing to merge, and nothing that could be merged in the wrong order.
+        SqlCompiled mainCompiled = compileSelect(withSelect.getMainSelect(), context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
+        // The CTE bodies and the main select were compiled with one context, so the main select's parameter
+        // list IS the statement's: nothing to merge, and nothing that could be merged in the wrong order.
         String combinedSql = withPrefix.toString() + mainCompiled.getSql();
         return new SqlCompiled(combinedSql, mainCompiled.getCountSql(), mainCompiled.getParameterNames(), true,
-                null, mainCompiled.getQueryMapping(), mainCompiled.getSqlUncompilableCondition(), mainCompiled.isCacheable(), positionalCount);
+                null, mainCompiled.getQueryMapping(), mainCompiled.getSqlUncompilableCondition(), mainCompiled.isCacheable(), context.getParameters().getPositionalCount());
     }
 
     // Union compilation
@@ -189,36 +154,29 @@ public final class ExpressionSqlCompiler {
         // (readForeignFields in particular expands foreign display fields into extra columns);
         // the first branch's query mapping then applies to every row of the union result.
         // The first branch's SqlBuild is kept because a union-level order by resolves against it.
-        // Every branch lands in one statement with one parameter list, so they share one positional count:
-        // a branch numbering names over only ITS OWN $n would allocate a slot another branch already uses.
-        List<Select<?>> branches = new ArrayList<>();
-        branches.add(union.getFirstSelect());
-        for (Object unionEntryObj : union.getUnions())
-            branches.add((Select<?>) ((Object[]) unionEntryObj)[1]);
-        int positionalCount = maxPositionalParameterIndex(branches);
-        return inStatement(positionalCount, () -> compileUnionBody(union, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount));
+        return compileUnion((Union<?>) union, newContext(union, null), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
     }
 
-    private static SqlCompiled compileUnionBody(Union union, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, int positionalCount) {
-        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader, positionalCount);
+    private static SqlCompiled compileUnion(Union<?> union, CompilationContext context, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
+        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader);
         SqlCompiled firstCompiled = firstBuild.toSqlCompiled(); // freezes the first branch's SQL
         // Branches are parenthesized so a per-branch order by/limit/offset remains valid SQL
         StringBuilder sql = new StringBuilder("(").append(firstCompiled.getSql()).append(')');
-        // The statement's one list, which every branch joins (see STATEMENT_PARAMETERS).
+        // The statement's one list: every branch is compiled with the same context.
         List<String> allParamNames = firstCompiled.getParameterNames();
         boolean cacheable = firstCompiled.isCacheable();
         for (Object unionEntryObj : union.getUnions()) {
             Object[] unionEntry = (Object[]) unionEntryObj;
             boolean unionAll = (Boolean) unionEntry[0];
             Select<?> branchSelect = (Select<?>) unionEntry[1];
-            SqlCompiled branchCompiled = compileSelect(branchSelect, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, positionalCount);
+            SqlCompiled branchCompiled = compileSelect(branchSelect, context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
             sql.append(unionAll ? " union all (" : " union (").append(branchCompiled.getSql()).append(')');
             cacheable &= branchCompiled.isCacheable();
         }
         if (union.getOrderBy() != null)
             compileUnionOrderBy(union.getOrderBy(), firstBuild, sql.append(" order by "), modelReader);
         return new SqlCompiled(sql.toString(), null, allParamNames, true,
-                null, firstCompiled.getQueryMapping(), firstCompiled.getSqlUncompilableCondition(), cacheable, positionalCount);
+                null, firstCompiled.getQueryMapping(), firstCompiled.getSqlUncompilableCondition(), cacheable, context.getParameters().getPositionalCount());
     }
 
     /**
@@ -282,37 +240,38 @@ public final class ExpressionSqlCompiler {
     }
 
     public static SqlCompiled compileSelect(Select select, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
-        return compileSelect(select, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader, null);
+        return compileSelect((Select<?>) select, newContext(select, null), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, modelReader);
     }
 
-    private static SqlCompiled compileSelect(Select select, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader, Integer forcedPositionalCount) {
-        return inStatement(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(select), () ->
-            buildSelect(select, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader, forcedPositionalCount)
-                .toSqlCompiled());
+    /**
+     * Compiles a select that is PART of a statement already being compiled - a CTE body, a union branch, a
+     * lateral subquery - with that statement's context. Not an entry point: public only because SqlBuild, in
+     * another package, compiles lateral subqueries through it.
+     */
+    public static SqlCompiled compileSelect(Select<?> select, CompilationContext context, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, CompilerDomainModelReader modelReader) {
+        return buildSelect(select, context, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, null, null, modelReader).toSqlCompiled();
     }
 
     // Insert compilation
 
     public static SqlCompiled compileInsert(Insert insert, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        // A write is one statement with one parameter list as well: without this, a full-select lateral in
-        // one of its subqueries opened a list of its own, and its names were numbered over the write's.
-        return inStatement(maxPositionalParameterIndex(insert), () -> buildInsert(insert, dbmsSyntax, modelReader).toSqlCompiled());
+        return buildInsert(insert, newContext(insert, null), dbmsSyntax, modelReader).toSqlCompiled();
     }
 
     // Update compilation
 
     public static SqlCompiled compileUpdate(Update update, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        return inStatement(maxPositionalParameterIndex(update), () -> buildUpdate(update, dbmsSyntax, modelReader).toSqlCompiled());
+        return buildUpdate(update, newContext(update, null), dbmsSyntax, modelReader).toSqlCompiled();
     }
 
     // Delete compilation
 
     public static SqlCompiled compileDelete(Delete delete, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        return inStatement(maxPositionalParameterIndex(delete), () -> buildDelete(delete, dbmsSyntax, modelReader).toSqlCompiled());
+        return buildDelete(delete, newContext(delete, null), dbmsSyntax, modelReader).toSqlCompiled();
     }
 
 
-     /*** Private entry points ***/
+     /*** Builds: one SqlBuild per select, all of a statement's sharing its context ***/
 
      // Select compilation
 
@@ -321,12 +280,15 @@ public final class ExpressionSqlCompiler {
         return buildSelect(select, o.build.getDbmsSyntax(), o.generateQueryMapping, o.readForeignFields, o.compileExpressions, o.build, o.clause, o.modelReader);
     }
 
+    /** A subquery of {@code parent}. Not an entry point: a whole select goes through compileSelect. */
     public static SqlBuild buildSelect(Select select, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader) {
-        return buildSelect(select, dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, parent, parentClause, modelReader, null);
+        if (parent == null) // it would be given a context of its own: no scope, and its own parameter slots
+            throw new IllegalArgumentException("buildSelect builds a subquery and needs its parent build - compile a whole select with compileSelect");
+        return buildSelect((Select<?>) select, parent.getContext(), dbmsSyntax, generateQueryMapping, readForeignFields, compileExpressions, parent, parentClause, modelReader);
     }
 
-    private static SqlBuild buildSelect(Select select, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader, Integer forcedPositionalCount) {
-        SqlBuild sqlBuild = createSqlOrderBuild(select, SqlClause.SELECT, dbmsSyntax, parent, modelReader, forcedPositionalCount);
+    private static SqlBuild buildSelect(Select<?> select, CompilationContext context, DbmsSqlSyntax dbmsSyntax, boolean generateQueryMapping, boolean readForeignFields, boolean compileExpressions, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader) {
+        SqlBuild sqlBuild = createSqlOrderBuild(select, SqlClause.SELECT, context, dbmsSyntax, parent, modelReader);
         // If this select's primary domain class came from a CTE alias, override the SQL table name
         if (select.getDomainClassCteAlias() != null)
             sqlBuild.setCteTableName(select.getDomainClassCteAlias());
@@ -374,26 +336,33 @@ public final class ExpressionSqlCompiler {
         return buildCommonSqlOrder(select, sqlBuild, grouped, dbmsSyntax, parent, parentClause, modelReader);
     }
 
-    private static SqlBuild createSqlOrderBuild(DqlStatement dqlStatement, SqlClause sqlClause, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, CompilerDomainModelReader modelReader, Integer forcedPositionalCount) {
-        SqlBuild sqlBuild = new SqlBuild(parent, dqlStatement.getDomainClass(), dqlStatement.getDomainClassAlias(), sqlClause, dbmsSyntax, modelReader);
-        if (parent == null)
-            sqlBuild.setScopeToken(COMPILING_SCOPE_TOKEN.get());
-        // Only the root: a subquery shares the statement's one parameter list, and asking it again would
-        // count the same references twice. A union branch or a CTE body IS a root by this test, yet the
-        // branches end up in ONE statement sharing ONE parameter list — so each is handed the maximum taken
-        // across all of them, rather than computing its own and numbering over a block the others also use.
-        if (parent == null) {
-            StatementParameters statement = STATEMENT_PARAMETERS.get();
-            if (statement != null) {
-                // One list and one offset for the whole statement (see STATEMENT_PARAMETERS). The outer
-                // statement's positional count already covers this root's own $n: maxPositionalParameterIndex
-                // walks CTE bodies, union branches and lateral subqueries.
-                sqlBuild.joinStatementParameters(statement.names, statement.anonymousCount, statement.maxPositionalEmitted);
-                sqlBuild.setNamedParameterOffset(statement.positionalCount);
-            } else
-                sqlBuild.setNamedParameterOffset(forcedPositionalCount != null ? forcedPositionalCount : maxPositionalParameterIndex(dqlStatement));
+    private static SqlBuild createSqlOrderBuild(DqlStatement dqlStatement, SqlClause sqlClause, CompilationContext context, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, CompilerDomainModelReader modelReader) {
+        return new SqlBuild(parent, context, dqlStatement.getDomainClass(), dqlStatement.getDomainClassAlias(), sqlClause, dbmsSyntax, modelReader);
+    }
+
+    /**
+     * How many slots the caller's own {@code $n} occupy in the whole statement - every CTE body, every union
+     * branch - so that names are numbered above all of them. A branch counting only ITS OWN $n would hand a
+     * name a slot another branch already uses.
+     */
+    private static int positionalParameterCount(DqlStatement<?> statement) {
+        if (statement instanceof WithSelect) {
+            WithSelect<?> withSelect = (WithSelect<?>) statement;
+            List<Select<?>> allSelects = new ArrayList<>();
+            for (Object cteEntry : withSelect.getCtes())
+                allSelects.add((Select<?>) ((Object[]) cteEntry)[1]);
+            allSelects.add(withSelect.getMainSelect());
+            return maxPositionalParameterIndex(allSelects);
         }
-        return sqlBuild;
+        if (statement instanceof Union) {
+            Union<?> union = (Union<?>) statement;
+            List<Select<?>> branches = new ArrayList<>();
+            branches.add(union.getFirstSelect());
+            for (Object unionEntryObj : union.getUnions())
+                branches.add((Select<?>) ((Object[]) unionEntryObj)[1]);
+            return maxPositionalParameterIndex(branches);
+        }
+        return maxPositionalParameterIndex(statement);
     }
 
     /** The highest {@code $n} across several selects that will share one parameter list. */
@@ -418,7 +387,7 @@ public final class ExpressionSqlCompiler {
                 // Into everything the other walks treat as one opaque term: a function call's arguments and
                 // order by, the operand of an `as`, the lateral subqueries of a nested select. A $n sits in
                 // any of them, and one this walk does not reach is a slot handed out twice (which
-                // SqlBuild.refuseSlotCollision now refuses, rather than emits).
+                // ParameterAllocator now refuses, rather than emits).
                 .setTraverseSqlExpressible(true)
                 .setFilterPersistentTerms(false);
         if (!(dqlStatement instanceof Select)) {
@@ -492,11 +461,8 @@ public final class ExpressionSqlCompiler {
             // - the term that correlates a subquery back to this row - knows what alias to emit. It cannot
             // read that from the build it is compiled by: inside exists(select Document where person = this)
             // that build is the subquery's, whose compiling class is Document.
-            Object previousScopeRowClass = sqlBuild.getScopeRowDomainClass();
-            String previousScopeRowAlias = sqlBuild.getScopeRowAlias();
-            boolean wasCompilingScopeCondition = sqlBuild.isCompilingScopeCondition();
-            sqlBuild.setScopeRow(dqlStatement.getDomainClass(), sqlBuild.getClassAlias(dqlStatement.getDomainClass(), modelReader));
-            sqlBuild.setCompilingScopeCondition(true);
+            CompilationContext context = sqlBuild.getContext();
+            CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(dqlStatement.getDomainClass(), sqlBuild.getClassAlias(dqlStatement.getDomainClass(), modelReader));
             try {
                 // Parenthesised, exactly as SqlBuild does for a join's predicate: a rule with a top-level
                 // `or` appended bare regroups the caller's own where clause, since `<filter> and A or B` is
@@ -532,8 +498,7 @@ public final class ExpressionSqlCompiler {
                 }
                 sqlBuild.prepareAppend(SqlClause.WHERE, " and ").append('(').append(scopeSql).append(')');
             } finally {
-                sqlBuild.setCompilingScopeCondition(wasCompilingScopeCondition);
-                sqlBuild.setScopeRow(previousScopeRowClass, previousScopeRowAlias);
+                context.exitScopeCondition(previousScopeRow);
             }
         }
         if (dqlStatement.getOrderBy() != null)
@@ -550,8 +515,8 @@ public final class ExpressionSqlCompiler {
 
     // Update compilation
 
-    private static SqlBuild buildInsert(Insert insert, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = createSqlOrderBuild(insert, SqlClause.INSERT, dbmsSyntax, null, modelReader, null);
+    private static SqlBuild buildInsert(Insert insert, CompilationContext context, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
+        SqlBuild sqlBuild = createSqlOrderBuild(insert, SqlClause.INSERT, context, dbmsSyntax, null, modelReader);
         String primaryKeySqlColumnName = modelReader.getDomainClassPrimaryKeySqlColumnName(insert.getDomainClass());
         sqlBuild.setAutoGeneratedKeyColumnNames(new String[]{primaryKeySqlColumnName});
         Options insertOptions = new Options(sqlBuild, SqlClause.INSERT, ", ", false, false, false, modelReader);
@@ -569,16 +534,16 @@ public final class ExpressionSqlCompiler {
 
     // Update compilation
 
-    private static SqlBuild buildUpdate(Update update, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = createSqlOrderBuild(update, SqlClause.UPDATE, dbmsSyntax, null, modelReader, null);
+    private static SqlBuild buildUpdate(Update update, CompilationContext context, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
+        SqlBuild sqlBuild = createSqlOrderBuild(update, SqlClause.UPDATE, context, dbmsSyntax, null, modelReader);
         compileExpression(update.getSetClause(), new Options(sqlBuild, SqlClause.UPDATE, ", ", false, false, false, modelReader));
         return buildCommonSqlOrder(update, sqlBuild, false, dbmsSyntax, null, null, modelReader);
     }
 
     // Delete compilation
 
-    private static SqlBuild buildDelete(Delete delete, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        SqlBuild sqlBuild = createSqlOrderBuild(delete, SqlClause.DELETE, dbmsSyntax, null, modelReader, null);
+    private static SqlBuild buildDelete(Delete delete, CompilationContext context, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
+        SqlBuild sqlBuild = createSqlOrderBuild(delete, SqlClause.DELETE, context, dbmsSyntax, null, modelReader);
         return buildCommonSqlOrder(delete, sqlBuild, false, dbmsSyntax, null, null, modelReader);
     }
 

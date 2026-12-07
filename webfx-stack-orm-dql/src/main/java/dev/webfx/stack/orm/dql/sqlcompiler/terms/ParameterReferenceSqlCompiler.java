@@ -24,7 +24,7 @@ public final class ParameterReferenceSqlCompiler extends AbstractTermSqlCompiler
         // statement that also uses $1 compiles to $1 as well, and the two silently share one slot.
         boolean positional = index > 0;
         if (positional)
-            o.build.notePositionalParameter(index);
+            o.build.getContext().getParameters().notePositional(index);
         String name = p.getName();
         if (index <= 0 && name != null && !p.isSearchParameter()) {
             if (p.isClientOnlyParameter(o.clause == SqlClause.SELECT)) // TODO: distinguish sql parameters from local parameters
@@ -32,8 +32,8 @@ public final class ParameterReferenceSqlCompiler extends AbstractTermSqlCompiler
             if (p.getRightDot() != null)
                 o.build.setCacheable(false);
             // Each parameter name is mapped to a slot past the caller's own positional block, the same one
-            // every time the name is used - see SqlBuild.allocateNamedParameterSlot.
-            index = o.build.allocateNamedParameterSlot(name);
+            // every time the name is used - see ParameterAllocator.
+            index = o.build.getContext().getParameters().allocateNamed(name);
             positional = true; // already a final slot: nothing more to add to it below
             /*
             int parameterIndex = e.getIndex() != -1 ? e.getIndex() : o.build.getParameterCount();
@@ -75,7 +75,7 @@ public final class ParameterReferenceSqlCompiler extends AbstractTermSqlCompiler
             */
         }
         if (!positional) // happens with `?` parameters (no name, no index), and with search parameters
-            index = o.build.allocateAnonymousParameterSlot(); // past the caller's own positional block
+            index = o.build.getContext().getParameters().allocateAnonymous(); // past the caller's own positional block
         o.build.addColumnInClause(null, o.build.getDbmsSyntax().generateParameterToken(index), null, null, o.clause, o.separator, false, false, o.generateQueryMapping);
     }
 
