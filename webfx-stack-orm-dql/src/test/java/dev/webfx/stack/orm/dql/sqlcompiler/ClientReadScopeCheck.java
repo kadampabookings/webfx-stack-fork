@@ -78,6 +78,37 @@ public class ClientReadScopeCheck {
               "select id from DocumentLine dl where document in (select id from Document d where event=$1)", 5,
               "select dl.id, dl.id from document_line as dl where dl.document in (select d.id from document as d where (d.event=$1) and (d.organization=5))");
 
+        // A UNION as the subquery: every branch is a Document read and every branch gets the condition. A
+        // branch left out would be the caller's way round it - `in (select <mine> union select <anyone's>)`.
+        check("every branch of a union subquery is scoped",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.event=$2) and (d.organization=5)))");
+        check("a branch with no where of its own is scoped too (union all)",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union all select id from Document d)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union all (select d.id from document as d where (d.organization=5)))");
+        check("and so are the branches of a union inside exists(...)",
+              "select id from DocumentLine dl where exists(select id from Document d where event=$1 union select id from Document d where ref=$2)", 5,
+              "select dl.id, dl.id from document_line as dl where exists((select d.id, d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id, d.id from document as d where (d.\"ref\"=$2) and (d.organization=5)))");
+        check("every branch of a union CTE body is scoped",
+              "with c as (select id from Document d where event=$1 union select id from Document d where ref=$2) select id from DocumentLine dl where document=$3", 5,
+              "with \"cte:c\" as ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.\"ref\"=$2) and (d.organization=5))) select dl.id, dl.id from document_line as dl where dl.document=$3");
+        check("with no token a union subquery is the union of what its branches always compiled to",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2)", null,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where d.event=$1) union (select d.id from document as d where d.event=$2))");
+        check("a union subquery's own order by is the union's, by output column",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2 order by id)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id from document as d where (d.event=$1) and (d.organization=5)) union (select d.id from document as d where (d.event=$2) and (d.organization=5)) order by 1)");
+        // A subquery operand's SQL does not carry its 'as' names, so a key naming one is emitted by position.
+        check("and may name an alias of the first branch",
+              "select id from DocumentLine dl where document in (select id, ref as r from Document d where event=$1 union select id, ref as r from Document d where event=$2 order by r desc)", 5,
+              "select dl.id, dl.id from document_line as dl where dl.document in ((select d.id, d.\"ref\" from document as d where (d.event=$1) and (d.organization=5)) union (select d.id, d.\"ref\" from document as d where (d.event=$2) and (d.organization=5)) order by 2 desc)");
+        checkRefused("a key that is no column of the union is refused, as at the top level",
+              "select id from DocumentLine dl where document in (select id from Document d where event=$1 union select id from Document d where event=$2 order by ref)", 5);
+        checkStatementParseRefused("the branches of a nested union must select the same class, as at the top level",
+              "select id from DocumentLine dl where document in (select id from Document union select id from Person)");
+        checkStatementParseRefused("and so must the branches of a union CTE body",
+              "with c as (select id from Document union select id from Person) select id from DocumentLine");
+
         // And an entity the provider does not scope is left exactly as it was.
         check("an unscoped entity is untouched", "select id from DocumentLine dl where document=$1", 5,
               "select dl.id, dl.id from document_line as dl where dl.document=$1");
@@ -411,6 +442,22 @@ public class ClientReadScopeCheck {
             // The parser wraps what a builder throws, so the refusal is looked for in the cause chain
             // rather than at the top: catching IllegalArgumentException alone reports every real refusal
             // as the wrong kind of failure.
+            if (isCausedByIllegalArgument(t)) {
+                pass++;
+                System.out.println("  ok   " + what);
+            } else {
+                fail++;
+                System.out.println("  FAIL " + what + " — refused, but with " + t);
+            }
+        }
+    }
+
+    private static void checkStatementParseRefused(String what, String dql) {
+        try {
+            ExpressionParser.parseStatement(dql, model());
+            fail++;
+            System.out.println("  FAIL " + what + " — parsed instead of being refused");
+        } catch (Throwable t) {
             if (isCausedByIllegalArgument(t)) {
                 pass++;
                 System.out.println("  ok   " + what);

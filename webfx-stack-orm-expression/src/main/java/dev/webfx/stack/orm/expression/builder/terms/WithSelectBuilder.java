@@ -5,7 +5,9 @@ import dev.webfx.stack.orm.expression.builder.ThreadLocalReferenceResolver;
 import dev.webfx.stack.orm.expression.terms.Alias;
 import dev.webfx.stack.orm.expression.terms.As;
 import dev.webfx.stack.orm.expression.terms.CteColumnRef;
+import dev.webfx.stack.orm.expression.terms.DqlStatement;
 import dev.webfx.stack.orm.expression.terms.Select;
+import dev.webfx.stack.orm.expression.terms.Union;
 import dev.webfx.stack.orm.expression.terms.WithSelect;
 import dev.webfx.stack.orm.expression.Expression;
 
@@ -23,7 +25,7 @@ import java.util.Set;
  */
 public final class WithSelectBuilder implements ReferenceResolver {
 
-    /** Each entry: {alias (String), SelectBuilder, materialized (Boolean)} */
+    /** Each entry: {alias (String), SelectBuilder or UnionBuilder, materialized (Boolean)} */
     private final List<Object[]> cteBuilders = new ArrayList<>();
     private SelectBuilder mainSelectBuilder;
     /** CTE alias → set of field alias names, populated during build() */
@@ -42,6 +44,16 @@ public final class WithSelectBuilder implements ReferenceResolver {
         cteBuilders.add(new Object[]{alias, cteBuilder, materialized});
     }
 
+    /** A CTE whose body is a union of selects. */
+    public void addCte(String alias, UnionBuilder cteBuilder, boolean materialized) {
+        cteBuilders.add(new Object[]{alias, cteBuilder, materialized});
+    }
+
+    /** The select standing for a CTE body's class and column names: the body itself, or a union's first branch. */
+    private static SelectBuilder firstSelectBuilder(Object cteBuilder) {
+        return cteBuilder instanceof UnionBuilder ? ((UnionBuilder) cteBuilder).getFirstSelectBuilder() : (SelectBuilder) cteBuilder;
+    }
+
     public void setMainSelect(SelectBuilder mainSelectBuilder) {
         this.mainSelectBuilder = mainSelectBuilder;
     }
@@ -54,9 +66,10 @@ public final class WithSelectBuilder implements ReferenceResolver {
             List<Object[]> ctes = new ArrayList<>(cteBuilders.size());
             for (Object[] entry : cteBuilders) {
                 String alias = (String) entry[0];
-                SelectBuilder cteBuilder = (SelectBuilder) entry[1];
-                Select<?> cteSelect = cteBuilder.build();
-                ctes.add(new Object[]{alias, cteSelect, entry[2]});
+                // The body is a Select or a Union; a union's class and column names are its first branch's
+                DqlStatement<?> cteBody = entry[1] instanceof UnionBuilder ? ((UnionBuilder) entry[1]).build() : ((SelectBuilder) entry[1]).build();
+                Select<?> cteSelect = cteBody instanceof Union ? ((Union<?>) cteBody).getFirstSelect() : (Select<?>) cteBody;
+                ctes.add(new Object[]{alias, cteBody, entry[2]});
                 // Register the CTE alias with the main select builder so it can resolve field references
                 mainSelectBuilder.addCteAlias(alias, cteSelect.getDomainClass());
                 // Index As-aliased field names so dot expressions like e.finalEvent can be resolved
@@ -90,7 +103,7 @@ public final class WithSelectBuilder implements ReferenceResolver {
         // Allow the main select's WHERE clause to reference CTE aliases
         for (Object[] entry : cteBuilders) {
             if (name.equals(entry[0])) {
-                SelectBuilder cteBuilder = (SelectBuilder) entry[1];
+                SelectBuilder cteBuilder = firstSelectBuilder(entry[1]);
                 Object domainClass = cteBuilder.buildingClass != null ? cteBuilder.buildingClass
                         : getModelReader().getDomainClassByName(cteBuilder.buildingClassName);
                 return new Alias(name, null, domainClass);

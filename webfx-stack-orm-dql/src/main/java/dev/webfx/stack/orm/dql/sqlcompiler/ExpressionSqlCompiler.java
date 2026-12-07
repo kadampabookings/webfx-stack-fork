@@ -34,7 +34,7 @@ import java.util.Map;
  * compiled through an entry point (it would get a parameter list of its own, and no scope).
  *
  * <p><b>For the compiler's own packages</b> (public because they are other packages, not because a caller
- * should use them): {@link #compileNestedSelect} and {@link #buildSelect} compile a part of a statement with
+ * should use them): {@link #compileNestedSelect} and {@link #buildSubquery} compile a part of a statement with
  * its context; {@link #compileExpression} dispatches one term to its term compiler.
  *
  * <p><b>Unrelated to compiling a statement:</b> {@link #declareSymbolSubclasses} lets the domain model have
@@ -92,7 +92,7 @@ public final class ExpressionSqlCompiler {
         if (read instanceof WithSelect)
             return compileWithSelect((WithSelect<?>) read, context, mode, dbmsSyntax, modelReader);
         if (read instanceof Union)
-            return compileUnion((Union<?>) read, context, mode, dbmsSyntax, modelReader);
+            return compileUnion((Union<?>) read, context, mode, dbmsSyntax, false, modelReader);
         return compileNestedSelect((Select<?>) read, context, mode, dbmsSyntax, modelReader);
     }
 
@@ -152,8 +152,11 @@ public final class ExpressionSqlCompiler {
             Object[] cte = (Object[]) cteEntry;
             if (!first) withPrefix.append(", ");
             String cteAlias = (String) cte[0];
-            Select<?> cteSelect = (Select<?>) cte[1];
-            SqlCompiled cteCompiled = buildSelect(cteSelect, context, ReadMode.SQL_ONLY, dbmsSyntax, null, null, true, modelReader).toSqlCompiled();
+            // The body is a select or a union of selects; anything else is refused by the cast. A union's
+            // branches are each compiled as a CTE body is - to SQL alone, holding no column twice.
+            SqlCompiled cteCompiled = cte[1] instanceof Union
+                    ? compileUnion((Union<?>) cte[1], context, ReadMode.SQL_ONLY, dbmsSyntax, true, modelReader)
+                    : buildSelect((Select<?>) cte[1], context, ReadMode.SQL_ONLY, dbmsSyntax, null, null, true, modelReader).toSqlCompiled();
             // AS MATERIALIZED forces Postgres to compute the CTE once: PG12+ inlines
             // single-reference CTEs by default, re-executing the body inside any correlated
             // subquery that references it (which defeats a precomputation CTE entirely).
@@ -170,12 +173,17 @@ public final class ExpressionSqlCompiler {
                 null, mainCompiled.getQueryMapping(), mainCompiled.getSqlUncompilableCondition(), mainCompiled.isCacheable(), context.getParameters().getPositionalCount());
     }
 
-    private static SqlCompiled compileUnion(Union<?> union, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
+    /**
+     * A union that is a statement, or the body of a CTE. (One met inside an expression is {@link #buildSubquery}.)
+     *
+     * @param namedResult true for a CTE body - see {@link #buildSelect(Select, CompilationContext, ReadMode, DbmsSqlSyntax, SqlBuild, SqlClause, boolean, CompilerDomainModelReader)}
+     */
+    private static SqlCompiled compileUnion(Union<?> union, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, boolean namedResult, CompilerDomainModelReader modelReader) {
         // Every branch is compiled in the SAME mode so they all emit the same column list (reading foreign
         // fields in particular expands foreign display fields into extra columns); the first branch's query
         // mapping then applies to every row of the union result.
         // The first branch's SqlBuild is kept because a union-level order by resolves against it.
-        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), context, mode, dbmsSyntax, null, null, false, modelReader);
+        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), context, mode, dbmsSyntax, null, null, namedResult, modelReader);
         SqlCompiled firstCompiled = firstBuild.toSqlCompiled(); // freezes the first branch's SQL
         // Branches are parenthesized so a per-branch order by/limit/offset remains valid SQL
         StringBuilder sql = new StringBuilder("(").append(firstCompiled.getSql()).append(')');
@@ -186,12 +194,12 @@ public final class ExpressionSqlCompiler {
             Object[] unionEntry = (Object[]) unionEntryObj;
             boolean unionAll = (Boolean) unionEntry[0];
             Select<?> branchSelect = (Select<?>) unionEntry[1];
-            SqlCompiled branchCompiled = compileNestedSelect(branchSelect, context, mode, dbmsSyntax, modelReader);
+            SqlCompiled branchCompiled = buildSelect(branchSelect, context, mode, dbmsSyntax, null, null, namedResult, modelReader).toSqlCompiled();
             sql.append(unionAll ? " union all (" : " union (").append(branchCompiled.getSql()).append(')');
             cacheable &= branchCompiled.isCacheable();
         }
         if (union.getOrderBy() != null)
-            compileUnionOrderBy(union.getOrderBy(), firstBuild, sql.append(" order by "), modelReader);
+            compileUnionOrderBy(union, firstBuild, sql.append(" order by "), modelReader);
         return new SqlCompiled(sql.toString(), null, allParamNames, true,
                 null, firstCompiled.getQueryMapping(), firstCompiled.getSqlUncompilableCondition(), cacheable, context.getParameters().getPositionalCount());
     }
@@ -200,13 +208,16 @@ public final class ExpressionSqlCompiler {
      * Compiles the union-level order by. SQL restricts a set-operation order by to OUTPUT columns
      * (names or ordinals) — arbitrary expressions are rejected by Postgres there. So each key is
      * resolved against the first branch's select columns:
-     * - a key naming a select-list 'as' alias is emitted as that alias (an output column name);
+     * - a key naming a select-list 'as' alias is emitted as that alias (an output column name) - or, where
+     *   the branch's SQL does not carry the alias (a subquery operand's select list is emitted without its
+     *   'as' names), as the ordinal of the column the alias was given to;
      * - any other key expression is scratch-compiled in the first branch's context and looked up
      *   among the first branch's select columns, then emitted as the matching column's ordinal.
      * A key matching no select column is an error: the caller must add the expression to the
      * select list of every branch (usually under an 'as' alias) before ordering by it.
      */
-    private static void compileUnionOrderBy(ExpressionArray<?> orderBy, SqlBuild firstBuild, StringBuilder sql, CompilerDomainModelReader modelReader) {
+    private static void compileUnionOrderBy(Union<?> union, SqlBuild firstBuild, StringBuilder sql, CompilerDomainModelReader modelReader) {
+        ExpressionArray<?> orderBy = union.getOrderBy();
         List<String> selectColumns = firstBuild.getSelectColumns();
         boolean first = true;
         for (Expression<?> key : orderBy.getExpressions()) {
@@ -217,12 +228,24 @@ public final class ExpressionSqlCompiler {
             Ordered<?> ordered = key instanceof Ordered ? (Ordered<?>) key : null;
             if (ordered != null)
                 operand = ordered.getOperand();
+            Expression<?> aliased = null; // what an alias the SQL does not carry was given to
             if (operand instanceof Alias) { // a select-list 'as' alias reference => an output column name
                 String aliasName = ((Alias<?>) operand).getName();
-                if (selectColumns.stream().noneMatch(column -> column.endsWith(" as " + aliasName)))
-                    throw new IllegalArgumentException("Union-level order by alias '" + aliasName + "' is not a select column alias of the first branch");
-                sql.append(aliasName);
-            } else { // any other expression => must match a select column, emitted as its ordinal
+                if (selectColumns.stream().noneMatch(column -> column.endsWith(" as " + aliasName))) {
+                    ExpressionArray<?> fields = union.getFirstSelect().getFields();
+                    if (fields != null)
+                        for (Expression<?> field : fields.getExpressions())
+                            if (field instanceof As && aliasName.equals(((As<?>) field).getAlias()))
+                                aliased = ((As<?>) field).getOperand();
+                    if (aliased == null)
+                        throw new IllegalArgumentException("Union-level order by alias '" + aliasName + "' is not a select column alias of the first branch");
+                }
+            }
+            if (operand instanceof Alias && aliased == null)
+                sql.append(((Alias<?>) operand).getName());
+            else { // any other expression => must match a select column, emitted as its ordinal
+                if (aliased != null)
+                    operand = aliased;
                 String operandSql = firstBuild.compileToScratchSqlText(operand, modelReader);
                 int ordinal = 0;
                 for (int i = 0; i < selectColumns.size(); i++) {
@@ -263,16 +286,46 @@ public final class ExpressionSqlCompiler {
     /*** Builds: one SqlBuild per select, all of a statement's sharing its context ***/
 
     /**
-     * A subquery met while compiling an expression: built with the context of the build that expression
-     * belongs to, in the mode the expression was being compiled with, and appended to that build's clause.
-     * For the term compilers; not an entry point.
+     * One select of a subquery: built with the context of the build that expression belongs to, in the mode
+     * the expression was being compiled with, and appended to that build's clause.
      */
-    public static SqlBuild buildSelect(Select<?> select, Options parentOptions) {
+    private static SqlBuild buildSelect(Select<?> select, Options parentOptions) {
         Options o = parentOptions;
         if (o.build == null) // it would be given a context of its own: no scope, and its own parameter slots
             throw new IllegalArgumentException("buildSelect builds a subquery and needs its parent build - compile a whole read with compileRead");
         ReadMode mode = ReadMode.of(o.generateQueryMapping, o.readForeignFields, o.compileExpressions);
         return buildSelect(select, o.build.getContext(), mode, o.build.getDbmsSyntax(), o.build, o.clause, false, o.modelReader);
+    }
+
+    /**
+     * A subquery met while compiling an expression - {@code (…)}, {@code in (…)}, {@code exists(…)} - which is
+     * a select or a union of selects. Each branch of a union is built exactly as a lone subquery is, by
+     * {@link #buildSelect(Select, Options)}: its own build, its own root admitted through
+     * {@code SqlBuild.admitToFrom} and so tier-checked and scoped on its own, the statement's one context.
+     * Nothing about a branch is decided here, which is what keeps a union from being a way round any of it.
+     * For the term compilers; not an entry point.
+     */
+    public static void buildSubquery(DqlStatement<?> query, Options parentOptions) {
+        if (query instanceof Select) {
+            buildSelect((Select<?>) query, parentOptions);
+            return;
+        }
+        Union<?> union = (Union<?>) query; // a subquery is one or the other (SelectExpression): anything else fails here
+        Options o = parentOptions;
+        if (o.build == null)
+            throw new IllegalArgumentException("buildSubquery builds a subquery and needs its parent build - compile a whole read with compileRead");
+        // Each branch appends its own SQL to the parent's clause (buildCommonSqlOrder); the brackets and the
+        // keyword are appended around it. Branches are parenthesised so that one's own order by/limit is valid SQL.
+        o.build.prepareAppend(o.clause, null).append('(');
+        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), o);
+        o.build.prepareAppend(o.clause, null).append(')');
+        for (Object[] unionEntry : union.getUnions()) {
+            o.build.prepareAppend(o.clause, null).append((Boolean) unionEntry[0] ? " union all (" : " union (");
+            buildSelect((Select<?>) unionEntry[1], o);
+            o.build.prepareAppend(o.clause, null).append(')');
+        }
+        if (union.getOrderBy() != null)
+            compileUnionOrderBy(union, firstBuild, o.build.prepareAppend(o.clause, null).append(" order by "), o.modelReader);
     }
 
     /**
@@ -346,11 +399,10 @@ public final class ExpressionSqlCompiler {
     private static int positionalParameterCount(DqlStatement<?> statement) {
         if (statement instanceof WithSelect) {
             WithSelect<?> withSelect = (WithSelect<?>) statement;
-            List<Select<?>> allSelects = new ArrayList<>();
-            for (Object cteEntry : withSelect.getCtes())
-                allSelects.add((Select<?>) ((Object[]) cteEntry)[1]);
-            allSelects.add(withSelect.getMainSelect());
-            return maxPositionalParameterIndex(allSelects);
+            int max = maxPositionalParameterIndex(withSelect.getMainSelect());
+            for (Object cteEntry : withSelect.getCtes()) // each body a select or a union: counted as a statement is
+                max = Math.max(max, positionalParameterCount((DqlStatement<?>) ((Object[]) cteEntry)[1]));
+            return max;
         }
         if (statement instanceof Union) {
             Union<?> union = (Union<?>) statement;

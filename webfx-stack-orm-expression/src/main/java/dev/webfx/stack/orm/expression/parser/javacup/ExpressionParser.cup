@@ -221,6 +221,8 @@ expr      ::= expr:left OR expr:right
 			  {: RESULT = new NotBuilder(e); :}
 			| EXISTS LPAREN select_query:select RPAREN
 			  {: RESULT = new ExistsBuilder(select); :}
+			| EXISTS LPAREN union_query:union RPAREN
+			  {: RESULT = new ExistsBuilder(union); :}
 			| LPAREN expr:e RPAREN
 			  {: RESULT = e; :}
 			| LBRACK expr_or_list:e RBRACK
@@ -251,6 +253,8 @@ expr      ::= expr:left OR expr:right
 			  {: RESULT = new InBuilder(left, right); :}
 			| expr:left IN LPAREN select_query:select RPAREN
 			  {: RESULT = new InBuilder(left, new SelectExpressionBuilder(select)); :}
+			| expr:left IN LPAREN union_query:union RPAREN
+			  {: RESULT = new InBuilder(left, new SelectExpressionBuilder(union)); :}
 			| expr:left LIKE expr:right
 			  {: RESULT = new LikeBuilder(left, right); :}
 			| expr:left LIKE ANY LPAREN expr:right RPAREN
@@ -273,6 +277,8 @@ expr      ::= expr:left OR expr:right
 			  {: RESULT = new TernaryExpressionBuilder(q, y, n); :}
 			| LPAREN select_query:select RPAREN
 			  {: RESULT = new SelectExpressionBuilder(select); :}
+			| LPAREN union_query:union RPAREN
+			  {: RESULT = new SelectExpressionBuilder(union); :}
             | THIS
               {: RESULT = ThisBuilder.SINGLETON; :}
             | OBJ_STATE
@@ -582,7 +588,17 @@ delete_statement ::= delete_where:delete
 
 /* with expression (CTEs) */
 
-with_cte_list ::= with_cte_list:with COMMA IDENTIFIER:alias AS LPAREN select_query:cte RPAREN
+/* A CTE body is a select or a union of selects - the union written as at the top level: bare
+   branches stop at where/group by, a trailing order by is the union's. */
+with_cte_list ::= with_cte_list:with COMMA IDENTIFIER:alias AS LPAREN union_query:cte RPAREN
+                    {: RESULT = with; RESULT.addCte(alias, cte, false); :}
+                | with_cte_list:with COMMA IDENTIFIER:alias AS MATERIALIZED LPAREN union_query:cte RPAREN
+                    {: RESULT = with; RESULT.addCte(alias, cte, true); :}
+                | WITH IDENTIFIER:alias AS LPAREN union_query:cte RPAREN
+                    {: RESULT = new WithSelectBuilder(); RESULT.addCte(alias, cte, false); :}
+                | WITH IDENTIFIER:alias AS MATERIALIZED LPAREN union_query:cte RPAREN
+                    {: RESULT = new WithSelectBuilder(); RESULT.addCte(alias, cte, true); :}
+                | with_cte_list:with COMMA IDENTIFIER:alias AS LPAREN select_query:cte RPAREN
                     {: RESULT = with; RESULT.addCte(alias, cte); :}
                 | with_cte_list:with COMMA IDENTIFIER:alias AS MATERIALIZED LPAREN select_query:cte RPAREN
                     {: RESULT = with; RESULT.addCte(alias, cte, true); :}

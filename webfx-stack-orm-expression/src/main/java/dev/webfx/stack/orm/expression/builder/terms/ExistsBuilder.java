@@ -7,18 +7,25 @@ import dev.webfx.stack.orm.expression.terms.Exists;
  */
 public final class ExistsBuilder extends ExpressionBuilder {
 
-    public final SelectBuilder select;
+    private final SelectBuilder select; // one of the two is set
+    private final UnionBuilder union;
 
     private Exists exists;
 
     public ExistsBuilder(SelectBuilder select) {
         this.select = select;
+        this.union = null;
+    }
+
+    public ExistsBuilder(UnionBuilder union) {
+        this.select = null;
+        this.union = union;
     }
 
     @Override
     public Exists build() {
         if (exists == null)
-            exists = new Exists(select.build());
+            exists = new Exists(union != null ? union.build() : select.build());
         return exists;
     }
 }

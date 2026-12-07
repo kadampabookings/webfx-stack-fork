@@ -99,6 +99,27 @@ public class ClientReadTierCheck {
         checkCompiles("a server-origin read (no token) is untouched by the additional-FROM rule",
                       "select p.email from Event e, Person p limit 50", null);
 
+        // A UNION INSIDE A STATEMENT (a subquery operand, a CTE body). Each branch is a select of its own and
+        // passes the same gate; a union is not a second way to write a subquery that is refused.
+        checkCompiles("a union subquery over public classes compiles for an anonymous caller",
+                      "select id from Event where id in (select id from Event where name=$1 union select id from Event where name=$2)", "anonymous");
+        checkRefused ("a back-office class in a union subquery is refused, though the root is public",
+                      "select id from Event where id in (select id from Letter where subject=$1 union select id from Letter where subject=$2)", "anonymous");
+        checkRefused ("and when only a branch's own subquery reaches it, the other branches being public",
+                      "select id from Event where id in (select id from Event union select id from Event where id in (select id from Letter))", "anonymous");
+        checkRefused ("and inside exists(...)",
+                      "select id from Event e where exists(select id from Letter where id=e.id union all select id from Letter where id=$1)", "anonymous");
+        checkRefused ("a back-office class in a union CTE body is refused, though the main select is public",
+                      "with l as (select id from Letter where subject=$1 union select id from Letter where subject=$2) select id from Event", "anonymous");
+        checkRefused ("a back-office union CTE body is refused for a guest too",
+                      "with l as (select id from Letter union select id from Letter where subject=$1) select id from DocumentLine", "guest");
+        checkRefused ("a guest's union branch over a class that is not the guest's is refused",
+                      "select id from DocumentLine where document in (select id from DocumentLine union select id from DocumentLine where id in (select id from Letter))", "guest");
+        checkCompiles("a g class in a union subquery compiles for a guest",
+                      "select id from DocumentLine where id in (select id from DocumentLine where item=$1 union select id from DocumentLine where item=$2)", "guest");
+        checkCompiles("with no token a union subquery over a back-office class is untouched",
+                      "select id from Event where id in (select id from Letter union select id from Letter where subject=$1)", null);
+
         // NON-TIER CALLERS ARE UNTOUCHED: a member token refuses nothing at the root.
         checkCompiles("a member may root a back-office class", "select id from Letter", "member");
         checkCompiles("a member may run the CTE the anonymous caller could not",

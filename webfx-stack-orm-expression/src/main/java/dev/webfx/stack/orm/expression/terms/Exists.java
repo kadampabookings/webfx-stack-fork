@@ -9,8 +9,9 @@ import dev.webfx.extras.type.Type;
  */
 public final class Exists extends SelectExpression {
 
-    public Exists(Select select) {
-        super(select);
+    /** @param query a {@link Select} or a {@link Union} */
+    public Exists(DqlStatement query) {
+        super(query);
     }
 
     @Override

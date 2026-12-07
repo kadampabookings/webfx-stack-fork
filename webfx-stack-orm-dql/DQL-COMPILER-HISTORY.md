@@ -27,6 +27,7 @@ Where a comment gave no date, the entry gives none.
 | H-11 | Every select's root is tier-checked; a comma-joined table gets the strict check | `ClientReadTier`, `SqlBuild.admitToFrom` |
 | H-12 | Joins are emitted in registration order | `SqlBuild.addJoinCondition2` |
 | H-13 | A CTE body does not hold its id column twice | `ExpressionSqlCompiler.buildSelect` |
+| H-14 | A subquery or CTE body may be a union; every branch is built as a select of its own | `ExpressionSqlCompiler.buildSubquery`, `compileUnion`; `SelectExpression.getQuery` |
 
 ---
 
@@ -253,3 +254,29 @@ The comparison is made on the compiled SQL, since `id`, `d.id` and a model field
 different expressions for one column.
 
 **Pinned by** `scripts/checks/dql-sql-corpus`.
+
+## H-14 A union inside a statement (2026-12-07)
+
+Until this date a union could only be a whole statement. The account rule `frontendAccount=X or
+accountPerson in (…)` cannot use an index as one `or`; split into
+`id in (select … where frontendAccount=X union select … where accountPerson in (…))` each half can
+(measured on staging: 2.8 s as an `or`, 63 ms as a union subquery, an index scan in each branch). So a
+subquery operand - `(…)`, `in (…)`, `exists(…)` - and a CTE body may now be a union of selects.
+
+Nothing new decides what a branch may read. A branch is built by the same `buildSelect` as a lone
+subquery or CTE body: its root passes `SqlBuild.admitToFrom`, so it is tier-checked and given its scope
+condition on its own, and it takes its parameter slots from the statement's one allocator. A union with
+an unscoped branch would otherwise be the way round every rule: `in (select <mine> union select
+<anyone's>)`.
+
+**Rule.** `SelectExpression` holds a `Select` or a `Union` and has no accessor returning one select;
+a CTE entry's body is likewise one or the other. Code that walks a statement must handle both, and code
+that assumed a select fails on the cast or does not compile - it cannot read the first branch and pass
+the rest. The two walkers in `webfx-stack-orm-dql-query-interceptor` (`CapabilityColumnWalk`,
+`DqlClientReadShaper`) walk every branch.
+
+**Not done.** A union as the main select of a WITH; a union-level limit/offset (parenthesise a branch
+to limit it).
+
+**Pinned by** `ClientReadScopeCheck`, `ClientReadTierCheck`, `ParameterNumberingCheck`; and, on the real
+model, `scripts/checks/account-read-scope`, `client-read-guard` and `dql-sql-corpus`.

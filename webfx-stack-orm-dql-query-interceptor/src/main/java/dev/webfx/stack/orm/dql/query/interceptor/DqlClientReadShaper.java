@@ -268,8 +268,8 @@ final class DqlClientReadShaper {
             for (Object[] cte : with.getCtes())
                 if (cte != null)
                     for (Object element : cte)
-                        if (element instanceof Select<?> s)
-                            collectConstructs(s, into);
+                        if (element instanceof Select<?> || element instanceof Union<?>) // a CTE body is either
+                            collectConstructs((DqlStatement<?>) element, into);
             collectConstructs(with.getMainSelect(), into);
             return;
         }
@@ -297,7 +297,7 @@ final class DqlClientReadShaper {
             return;
         into.add(expression.getClass().getSimpleName());
         if (expression instanceof SelectExpression<?> subquery) {
-            collectConstructs(subquery.getSelect(), into);
+            collectConstructs(subquery.getQuery(), into); // a select, or a union walked branch by branch
             return;
         }
         if (expression instanceof Call<?> call) {

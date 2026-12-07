@@ -119,6 +119,26 @@ public class ParameterNumberingCheck {
                 "update Document set ref=?r where id=?id",
                 "update document as t1 set \"ref\"=$1 where t1.id=$2", "[r, id]", 0);
 
+        // A UNION INSIDE A STATEMENT - a subquery operand, a CTE body. Its branches share the statement's one
+        // list like every other select of it: counted before any name is numbered, wherever the maximum sits.
+        check("union subquery: the name is outside it, the maximum in its second branch",
+                "select id from Document where ref=?r and person in (select id from Document where event=$1 union select id from Document where cart=$2)",
+                "where t1.\"ref\"=$3 and t1.person in ((select tt1.id from document as tt1 where tt1.event=$1) union (select tt1.id from document as tt1 where tt1.cart=$2))", "[r]", 2);
+        check("union subquery: the name is in its first branch, the maximum in its second",
+                "select id from Document where person in (select id from Document where ref=?r union select id from Document where cart=$2 and event=$1)",
+                "where t1.person in ((select tt1.id from document as tt1 where tt1.\"ref\"=$3) union (select tt1.id from document as tt1 where tt1.cart=$2 and tt1.event=$1))", "[r]", 2);
+        check("union CTE body: the name is in the main select, the maximum in the body's second branch",
+                "with c as (select id from Document where event=$1 union select id from Document where cart=$3) select id from Document where ref=?r and event=$2",
+                "with \"cte:c\" as ((select t1.id from document as t1 where t1.event=$1) union (select t1.id from document as t1 where t1.cart=$3)) select t1.id, t1.id from document as t1 where t1.\"ref\"=$4 and t1.event=$2", "[r]", 3);
+        check("union CTE body: a name in each branch, and one in the main select",
+                "with c as (select id from Document where ref=?a union all select id from Document where ref=?b) select id from Document where ref=?c and event=$1",
+                "with \"cte:c\" as ((select t1.id from document as t1 where t1.\"ref\"=$2) union all (select t1.id from document as t1 where t1.\"ref\"=$3)) select t1.id, t1.id from document as t1 where t1.\"ref\"=$4 and t1.event=$1", "[a, b, c]", 1);
+        check("? is counted across the branches of a union subquery",
+                "select id from Document where event=? and person in (select id from Document where event=? union select id from Document where ref=?)",
+                "where t1.event=$1 and t1.person in ((select tt1.id from document as tt1 where tt1.event=$2) union (select tt1.id from document as tt1 where tt1.\"ref\"=$3))", "[]", 0);
+        checkRefused("? and a name across the branches of a union subquery are refused",
+                "select id from Document where person in (select id from Document where event=? union select id from Document where ref=?r)");
+
         // THE UNNAMED `?`. It had a counter of its own, per root, beside the list of names - so it collided
         // with a name in the same statement (`event=$1 and "ref"=$1` for `event=? and ref=?r`), and with
         // itself across the roots of one statement (each union branch and CTE body counted from 1).
