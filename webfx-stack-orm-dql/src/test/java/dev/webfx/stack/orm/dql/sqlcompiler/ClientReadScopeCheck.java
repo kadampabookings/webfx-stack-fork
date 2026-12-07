@@ -373,6 +373,11 @@ public class ClientReadScopeCheck {
             }
         }
 
+        // compileRead is the entry point every scoped read goes through. A write handed to it used to fail on a
+        // cast; it is refused by name, so that "it happened not to compile" is never what stops one.
+        checkRefused("a write is not compiled as a read", "update Document set ref=1 where id=1", 5);
+        checkRefused("a delete is not compiled as a read", "delete Document where id=1", 5);
+
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");
         if (fail > 0)
             throw new AssertionError(fail + " scope injection checks failed");
@@ -437,8 +442,8 @@ public class ClientReadScopeCheck {
     private static void checkRefused(String what, String dql, Object scopeToken) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            SqlCompiled compiled = ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            SqlCompiled compiled = ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             fail++;
             System.out.println("  FAIL " + what);
             System.out.println("         compiled instead to " + compiled.getSql());
@@ -454,8 +459,8 @@ public class ClientReadScopeCheck {
     private static void check(String what, String dql, Object scopeToken, String expectedSql) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            SqlCompiled compiled = ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            SqlCompiled compiled = ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             if (expectedSql.equals(compiled.getSql())) {
                 pass++;
                 System.out.println("  ok   " + what);

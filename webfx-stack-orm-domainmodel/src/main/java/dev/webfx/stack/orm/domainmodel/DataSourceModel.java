@@ -2,13 +2,12 @@ package dev.webfx.stack.orm.domainmodel;
 
 import dev.webfx.stack.orm.domainmodel.lciimpl.CompilerDomainModelReaderImpl;
 import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
+import dev.webfx.stack.orm.dql.sqlcompiler.ReadMode;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlCompiled;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.DbmsSqlSyntax;
 import dev.webfx.stack.orm.expression.terms.DqlStatement;
 import dev.webfx.stack.orm.expression.terms.Select;
-import dev.webfx.stack.orm.expression.terms.Union;
-import dev.webfx.stack.orm.expression.terms.WithSelect;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -56,7 +55,7 @@ public final class DataSourceModel implements HasDomainModel {
         SqlCompiled sqlCompiled = sqlCompiledCache.get(stringSelect);
         //if (sqlCompiled != null) Logger.log("Reusing cached sql compiled! :-)");
         if (sqlCompiled == null)
-            sqlCompiledCache.put(stringSelect, sqlCompiled = compileSelectOrWithSelect(parseStatement(stringSelect), false));
+            sqlCompiledCache.put(stringSelect, sqlCompiled = compileRead(parseStatement(stringSelect), false, null));
         return sqlCompiled;
     }
 
@@ -83,17 +82,13 @@ public final class DataSourceModel implements HasDomainModel {
         String key = ScopedCompilationCache.keyOf(stringSelect, scopeToken);
         SqlCompiled sqlCompiled = cache.get(key);
         if (sqlCompiled == null)
-            cache.put(key, sqlCompiled = ExpressionSqlCompiler.compileForScope(parseStatement(stringSelect), scopeToken,
-                    getDbmsSqlSyntax(), true, true, compileExpressions, getCompilerDomainModelReader()));
+            cache.put(key, sqlCompiled = compileRead(parseStatement(stringSelect), compileExpressions, scopeToken));
         return sqlCompiled;
     }
 
-    private SqlCompiled compileSelectOrWithSelect(DqlStatement<?> statement, boolean compileExpressions) {
-        if (statement instanceof WithSelect)
-            return ExpressionSqlCompiler.compileWithSelect((WithSelect<?>) statement, getDbmsSqlSyntax(), true, true, compileExpressions, getCompilerDomainModelReader());
-        if (statement instanceof Union)
-            return ExpressionSqlCompiler.compileUnion((Union<?>) statement, getDbmsSqlSyntax(), true, true, compileExpressions, getCompilerDomainModelReader());
-        return compileSelect((Select<?>) statement, compileExpressions);
+    /** A read compiled to load entities, under {@code scopeToken} (null: as written, under no scope). */
+    private SqlCompiled compileRead(DqlStatement<?> read, boolean compileExpressions, Object scopeToken) {
+        return ExpressionSqlCompiler.compileRead(read, scopeToken, ReadMode.entities(compileExpressions), getDbmsSqlSyntax(), getCompilerDomainModelReader());
     }
 
     public <T> Select<T> parseSelect(String definition) {
@@ -106,7 +101,7 @@ public final class DataSourceModel implements HasDomainModel {
     }
 
     public SqlCompiled compileSelect(Select<?> select, boolean compileExpressions) {
-        return ExpressionSqlCompiler.compileSelect(select, getDbmsSqlSyntax(), true, true, compileExpressions, getCompilerDomainModelReader());
+        return compileRead(select, compileExpressions, null);
     }
 
     public String translateQuery(String queryLanguage, String query) {

@@ -132,8 +132,8 @@ public class ClientReadTierCheck {
     private static void checkCompiles(String what, String dql, Object scopeToken) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             pass++;
             System.out.println("  ok   " + what);
         } catch (Throwable t) {
@@ -145,8 +145,8 @@ public class ClientReadTierCheck {
     private static void checkRefused(String what, String dql, Object scopeToken) {
         try {
             DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-            SqlCompiled compiled = ExpressionSqlCompiler.compileForScope(
-                statement, scopeToken, PostgresSyntax.get(), false, false, false, compilerModel());
+            SqlCompiled compiled = ExpressionSqlCompiler.compileRead(
+                statement, scopeToken, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
             fail++;
             System.out.println("  FAIL " + what);
             System.out.println("         compiled instead to " + compiled.getSql());

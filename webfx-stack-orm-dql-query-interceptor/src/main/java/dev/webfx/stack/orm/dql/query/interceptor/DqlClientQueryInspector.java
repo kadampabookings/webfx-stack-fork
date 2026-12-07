@@ -11,12 +11,11 @@ import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.orm.datasourcemodel.service.DataSourceModelService;
 import dev.webfx.stack.orm.domainmodel.DataSourceModel;
 import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
+import dev.webfx.stack.orm.dql.sqlcompiler.ReadMode;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.DbmsSqlSyntax;
 import dev.webfx.stack.orm.expression.terms.DqlStatement;
 import dev.webfx.stack.orm.expression.terms.Select;
-import dev.webfx.stack.orm.expression.terms.Union;
-import dev.webfx.stack.orm.expression.terms.WithSelect;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -354,15 +353,11 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
                                    boolean compileExpressions, CompilerDomainModelReader reader) {
         DbmsSqlSyntax syntax = dataSourceModel.getDbmsSqlSyntax();
         DqlStatement<?> parsed = dataSourceModel.parseStatement(statement);
-        if (parsed instanceof WithSelect<?> withSelect)
-            ExpressionSqlCompiler.compileWithSelect(withSelect, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Union<?> union)
-            ExpressionSqlCompiler.compileUnion(union, syntax, true, true, compileExpressions, reader);
-        else if (parsed instanceof Select<?> select)
-            ExpressionSqlCompiler.compileSelect(select, syntax, true, true, compileExpressions, reader);
+        if (ExpressionSqlCompiler.isRead(parsed))
+            ExpressionSqlCompiler.compileRead(parsed, null, ReadMode.entities(compileExpressions), syntax, reader);
         else
-            // An insert, update or delete sent to the QUERY endpoint. The real path would fail casting it; this
-            // refuses it on purpose instead of relying on that.
+            // An insert, update or delete sent to the QUERY endpoint. compileRead refuses one too; this says so
+            // in the endpoint's own words, before the compiler is reached.
             throw new IllegalArgumentException("Only a select may be sent as a query");
         return parsed;
     }

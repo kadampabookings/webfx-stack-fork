@@ -37,8 +37,7 @@ import java.util.List;
  *       not know how many it started;</li>
  *   <li>a subquery is rendered to a string and appended to its parent's clause, frozen;</li>
  *   <li>a scalar lateral subquery is assembled by hand around the detached text of each field, compiled as
- *       VALUES - so a column in it has no table alias;</li>
- *   <li>{@link SqlBuild#evaluateLimit} reads a number back out of the LIMIT text.</li>
+ *       VALUES - so a column in it has no table alias.</li>
  * </ul>
  *
  * @author Bruno Salmon

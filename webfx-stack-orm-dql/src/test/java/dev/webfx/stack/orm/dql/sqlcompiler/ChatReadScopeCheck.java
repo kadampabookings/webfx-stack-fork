@@ -269,8 +269,8 @@ public class ChatReadScopeCheck {
 
     private static SqlCompiled compile(String dql) {
         DqlStatement<?> statement = ExpressionParser.parseStatement(dql, model());
-        return ExpressionSqlCompiler.compileForScope(
-            statement, 5, PostgresSyntax.get(), false, false, false, compilerModel());
+        return ExpressionSqlCompiler.compileRead(
+                statement, 5, ReadMode.SQL_ONLY, PostgresSyntax.get(), compilerModel());
     }
 
     /**

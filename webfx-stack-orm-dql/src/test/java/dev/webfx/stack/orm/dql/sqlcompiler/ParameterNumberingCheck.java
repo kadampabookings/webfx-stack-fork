@@ -209,8 +209,8 @@ public class ParameterNumberingCheck {
                 compiled = ExpressionSqlCompiler.compileStatement(statement, PostgresSyntax.get(), new CompilerDomainModelReaderMock());
             } else {
                 Select<?> select = ExpressionParser.parseSelect(dql, model);
-                compiled = ExpressionSqlCompiler.compileSelect(
-                        select, PostgresSyntax.get(), false, false, new CompilerDomainModelReaderMock());
+                compiled = ExpressionSqlCompiler.compileRead(
+                        select, null, ReadMode.SQL_ONLY, PostgresSyntax.get(), new CompilerDomainModelReaderMock());
             }
             boolean ok = compiled.getSql().endsWith(expectedSqlTail)
                     && compiled.getParameterNames().toString().equals(expectedNames)

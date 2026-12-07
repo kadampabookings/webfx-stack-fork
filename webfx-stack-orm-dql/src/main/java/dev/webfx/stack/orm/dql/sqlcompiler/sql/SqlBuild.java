@@ -8,7 +8,6 @@ import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.HsqlSyntax;
 import dev.webfx.stack.orm.dql.sqlcompiler.terms.Options;
 import dev.webfx.stack.orm.dql.sqlcompiler.mapping.QueryColumnToEntityFieldMapping;
 import dev.webfx.stack.orm.dql.sqlcompiler.mapping.QueryRowToEntityMapping;
-import dev.webfx.platform.util.Numbers;
 import dev.webfx.platform.util.Strings;
 
 import java.util.ArrayList;
@@ -100,10 +99,6 @@ public final class SqlBuild {
         this.statementClause = clause;
     }
 
-    public Object getSelectDomainClass() {
-        return selectDomainClass;
-    }
-
     public DbmsSqlSyntax getDbmsSyntax() {
         return dbmsSyntax;
     }
@@ -124,7 +119,7 @@ public final class SqlBuild {
         return context.getScopeToken();
     }
 
-    public boolean isCompilingScopeCondition() {
+    private boolean isCompilingScopeCondition() {
         return context.isCompilingScopeCondition();
     }
 
@@ -198,7 +193,7 @@ public final class SqlBuild {
         return sql;
     }
 
-    public String toCountSql() {
+    private String toCountSql() {
         if (countSql == null) {
             StringBuilder sb = new StringBuilder();
             sb.append("select count(*) from ");
@@ -295,11 +290,6 @@ public final class SqlBuild {
     private StringBuilder textOrEmpty(SqlClause clause) {
         StringBuilder text = clauses.text(clause);
         return text != null ? text : new StringBuilder();
-    }
-
-    public int evaluateLimit() {
-        StringBuilder limit = clauses.text(SqlClause.LIMIT);
-        return Strings.isEmpty(limit) ? -1 : Numbers.intValue(limit);
     }
 
 
@@ -565,7 +555,7 @@ public final class SqlBuild {
             // being compiled, should there be one: see CompilationContext.suspendScopeCondition.
             CompilationContext.ScopeRow suspended = context.suspendScopeCondition();
             try {
-                SqlCompiled compiled = dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileSelect(subquery, context, dbmsSyntax, false, false, false, modelReader);
+                SqlCompiled compiled = dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileNestedSelect(subquery, context, dev.webfx.stack.orm.dql.sqlcompiler.ReadMode.SQL_ONLY, dbmsSyntax, modelReader);
                 lateralSqlMap.put(alias, compiled.getSql());
             } finally {
                 context.exitScopeCondition(suspended);
