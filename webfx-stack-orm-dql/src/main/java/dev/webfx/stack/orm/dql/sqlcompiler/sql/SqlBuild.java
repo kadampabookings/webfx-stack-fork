@@ -600,10 +600,24 @@ public final class SqlBuild {
 
     /** Returns this build's select columns as individual SQL texts, in emission order (so ordinal = index + 1). */
     public List<String> getSelectColumns() {
+        return splitSelectColumns(clauses.text(SqlClause.SELECT));
+    }
+
+    /**
+     * Compiles into a select list off to the side - leaving this build's own SELECT as it was - and returns
+     * the SQL. Whatever else the compilation registers (joins, parameters) is registered on this build as
+     * usual. For a caller that has to look at a select list before deciding what goes in front of it.
+     */
+    public String compileSelectListAside(Runnable compilation) {
+        return clauses.detached(SqlClause.SELECT, compilation);
+    }
+
+    /** A select list as its individual columns, split at the commas that are not inside a call or a string. */
+    public static List<String> splitSelectColumns(CharSequence selectList) {
         List<String> columns = new ArrayList<>();
-        StringBuilder select = clauses.text(SqlClause.SELECT);
-        if (select == null)
+        if (selectList == null)
             return columns;
+        String select = selectList.toString();
         int depth = 0, start = 0;
         boolean inQuote = false;
         for (int i = 0; i < select.length(); i++) {

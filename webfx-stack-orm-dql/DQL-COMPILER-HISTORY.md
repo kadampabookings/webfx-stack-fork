@@ -26,6 +26,7 @@ Where a comment gave no date, the entry gives none.
 | H-10 | A WHERE is the author's filter and a list of conditions, every side parenthesised | `SqlClauses.where`, `detached` |
 | H-11 | Every select's root is tier-checked; a comma-joined table gets the strict check | `ClientReadTier`, `SqlBuild.admitToFrom` |
 | H-12 | Joins are emitted in registration order | `SqlBuild.addJoinCondition2` |
+| H-13 | A CTE body does not hold its id column twice | `ExpressionSqlCompiler.buildSelect` |
 
 ---
 
@@ -233,3 +234,22 @@ out of the planner's reach.
 
 **Rule.** Joins are kept in a `LinkedHashMap` and emitted in the order they were registered:
 select-clause joins first, where-clause joins last.
+
+## H-13 A CTE body that selected `id` could not be read
+
+**Found 2026-12-07**, by running statements against staging through the CLI.
+
+The compiler adds the id column to every select. A CTE body that also selects `id` was compiled to
+`select t1.id, t1.id from ...`, so the CTE held two columns of the same name. Postgres refused the main
+select's `select t1.id from "cte:d" as t1` with error 42702, "column reference id is ambiguous". The
+statement `with d as (select id from Document where event=$1) select id from d` failed for every caller.
+It failed closed.
+
+A select that is not a CTE body can hold the column twice without harm: its columns are read by
+position.
+
+**Rule.** In a CTE body the added id column is left out when the fields already emit that same column.
+The comparison is made on the compiled SQL, since `id`, `d.id` and a model field mapped to the key are
+different expressions for one column.
+
+**Pinned by** `scripts/checks/dql-sql-corpus`.

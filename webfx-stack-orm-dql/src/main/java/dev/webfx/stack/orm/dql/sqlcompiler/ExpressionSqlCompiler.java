@@ -153,7 +153,7 @@ public final class ExpressionSqlCompiler {
             if (!first) withPrefix.append(", ");
             String cteAlias = (String) cte[0];
             Select<?> cteSelect = (Select<?>) cte[1];
-            SqlCompiled cteCompiled = compileNestedSelect(cteSelect, context, ReadMode.SQL_ONLY, dbmsSyntax, modelReader);
+            SqlCompiled cteCompiled = buildSelect(cteSelect, context, ReadMode.SQL_ONLY, dbmsSyntax, null, null, true, modelReader).toSqlCompiled();
             // AS MATERIALIZED forces Postgres to compute the CTE once: PG12+ inlines
             // single-reference CTEs by default, re-executing the body inside any correlated
             // subquery that references it (which defeats a precomputation CTE entirely).
@@ -175,7 +175,7 @@ public final class ExpressionSqlCompiler {
         // fields in particular expands foreign display fields into extra columns); the first branch's query
         // mapping then applies to every row of the union result.
         // The first branch's SqlBuild is kept because a union-level order by resolves against it.
-        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), context, mode, dbmsSyntax, null, null, modelReader);
+        SqlBuild firstBuild = buildSelect(union.getFirstSelect(), context, mode, dbmsSyntax, null, null, false, modelReader);
         SqlCompiled firstCompiled = firstBuild.toSqlCompiled(); // freezes the first branch's SQL
         // Branches are parenthesized so a per-branch order by/limit/offset remains valid SQL
         StringBuilder sql = new StringBuilder("(").append(firstCompiled.getSql()).append(')');
@@ -257,7 +257,7 @@ public final class ExpressionSqlCompiler {
      * it. A caller with a statement and no context wants {@link #compileRead}.
      */
     public static SqlCompiled compileNestedSelect(Select<?> select, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, CompilerDomainModelReader modelReader) {
-        return buildSelect(select, context, mode, dbmsSyntax, null, null, modelReader).toSqlCompiled();
+        return buildSelect(select, context, mode, dbmsSyntax, null, null, false, modelReader).toSqlCompiled();
     }
 
     /*** Builds: one SqlBuild per select, all of a statement's sharing its context ***/
@@ -272,10 +272,14 @@ public final class ExpressionSqlCompiler {
         if (o.build == null) // it would be given a context of its own: no scope, and its own parameter slots
             throw new IllegalArgumentException("buildSelect builds a subquery and needs its parent build - compile a whole read with compileRead");
         ReadMode mode = ReadMode.of(o.generateQueryMapping, o.readForeignFields, o.compileExpressions);
-        return buildSelect(select, o.build.getContext(), mode, o.build.getDbmsSyntax(), o.build, o.clause, o.modelReader);
+        return buildSelect(select, o.build.getContext(), mode, o.build.getDbmsSyntax(), o.build, o.clause, false, o.modelReader);
     }
 
-    private static SqlBuild buildSelect(Select<?> select, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, SqlClause parentClause, CompilerDomainModelReader modelReader) {
+    /**
+     * @param namedResult true for a CTE body: a select whose columns are read BY NAME by the rest of the
+     *                    statement, so it must not hold the same column twice (see the select list below)
+     */
+    private static SqlBuild buildSelect(Select<?> select, CompilationContext context, ReadMode mode, DbmsSqlSyntax dbmsSyntax, SqlBuild parent, SqlClause parentClause, boolean namedResult, CompilerDomainModelReader modelReader) {
         SqlBuild sqlBuild = createSqlOrderBuild(select, SqlClause.SELECT, context, dbmsSyntax, parent, modelReader);
         // If this select's primary domain class came from a CTE alias, override the SQL table name
         if (select.getDomainClassCteAlias() != null)
@@ -300,10 +304,29 @@ public final class ExpressionSqlCompiler {
             }
         sqlBuild.setDistinct(select.isDistinct());
         boolean grouped = select.getGroupBy() != null;
-        if (select.isIncludeIdColumn() || select.getFields() == null /* <= because a SQL select must have at least 1 column to read */)
-            sqlBuild.addColumnInClause(select.isUseRowNumberAsId() ? null : sqlBuild.getTableAlias(), select.isUseRowNumberAsId() ? "row_number() over ()" : modelReader.getDomainClassPrimaryKeySqlColumnName(select.getDomainClass()), null, null, SqlClause.SELECT, "", grouped, false, true);
-        if (select.getFields() != null)
-            compileExpression(select.getFields(), new Options(sqlBuild, SqlClause.SELECT, ", ", grouped, mode.isGenerateQueryMapping(), mode.isReadForeignFields(), mode.isCompileExpressions(), modelReader));
+        // The select list: the id column the compiler adds, then the fields the statement wrote.
+        boolean implicitId = select.isIncludeIdColumn() || select.getFields() == null /* <= because a SQL select must have at least 1 column to read */;
+        Runnable addImplicitId = () -> sqlBuild.addColumnInClause(select.isUseRowNumberAsId() ? null : sqlBuild.getTableAlias(), select.isUseRowNumberAsId() ? "row_number() over ()" : modelReader.getDomainClassPrimaryKeySqlColumnName(select.getDomainClass()), null, null, SqlClause.SELECT, "", grouped, false, true);
+        Options fieldsOptions = new Options(sqlBuild, SqlClause.SELECT, ", ", grouped, mode.isGenerateQueryMapping(), mode.isReadForeignFields(), mode.isCompileExpressions(), modelReader);
+        if (namedResult && implicitId && select.getFields() != null) {
+            // A CTE body that itself selects `id` would hold the id column twice, and Postgres refuses any
+            // read of a name the CTE holds twice ("column reference is ambiguous"). So the added id is left
+            // out when the fields already emit that very column. Decided on the SQL the two compile to and
+            // not on the expressions, because `id`, `d.id` and a model field mapped to the key are three
+            // expressions for one column. A CTE body with no such duplicate compiles to the SQL it always
+            // has. (History: H-13.)
+            String fieldsSql = sqlBuild.compileSelectListAside(() -> compileExpression(select.getFields(), fieldsOptions));
+            String idSql = sqlBuild.compileSelectListAside(addImplicitId);
+            if (!SqlBuild.splitSelectColumns(fieldsSql).contains(idSql))
+                sqlBuild.prepareAppend(SqlClause.SELECT, "").append(idSql);
+            if (!fieldsSql.isEmpty())
+                sqlBuild.prepareAppend(SqlClause.SELECT, ", ").append(fieldsSql);
+        } else {
+            if (implicitId)
+                addImplicitId.run();
+            if (select.getFields() != null)
+                compileExpression(select.getFields(), fieldsOptions);
+        }
         if (select.getGroupBy() != null)
             compileExpression(select.getGroupBy(), new Options(sqlBuild, SqlClause.GROUP_BY, ", ", grouped, false, false, modelReader));
         if (select.getHaving() != null)
