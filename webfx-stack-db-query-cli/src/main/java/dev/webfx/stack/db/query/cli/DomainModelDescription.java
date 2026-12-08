@@ -83,6 +83,78 @@ public final class DomainModelDescription {
             .toList();
     }
 
+    /**
+     * One field of one class, with everything a caller needs to reason about it and no model type.
+     *
+     * <p>Here rather than in the caller because the model types are not visible from every module that
+     * has a question about a column — {@code kbs-cli-application} declares no dependency on
+     * {@code webfx-stack-orm-domainmodel}, and adding one to a WebFX-managed {@code module-info} to
+     * carry four strings is the wrong trade. The alternative was the same fifteen-line conversion in
+     * each front end, which is the drift this class exists to prevent.
+     *
+     * @param entity   the class, as DQL names it
+     * @param table    its SQL table, which is what a column rule names
+     * @param idColumn the SQL column holding the class's primary key, so a caller can tell the id
+     *                 apart from the rest without a second lookup
+     * @param field    the field, as DQL names it
+     * @param column   its SQL column, or null for a field the model computes
+     * @param computed whether the model computes it from an expression rather than storing it
+     * @param foreign  the class this field points at, or null when it is not a foreign key. Selecting
+     *                 a bare foreign key is not a plain column read: the compiler expands it into that
+     *                 class's identifier fields, so the read can be refused by a rule naming none of
+     *                 the columns in the statement
+     */
+    public record ColumnOfClass(String entity, String table, String idColumn, String field,
+                                String column, boolean computed, String foreign) {
+
+        /** The declaration key every column rule uses, or null when the field has no column. */
+        public String key() {
+            return table == null || column == null ? null : table + "." + column;
+        }
+
+        /** Whether this field is the class's own primary key. */
+        public boolean isId() {
+            return column != null && column.equals(idColumn);
+        }
+
+        /** Whether this field points at another class. */
+        public boolean isForeignKey() {
+            return foreign != null;
+        }
+
+        /** Whether this field is stored in a column, which is the only kind a column rule can name. */
+        public boolean stored() {
+            return table != null && column != null && !computed;
+        }
+    }
+
+    /**
+     * Every field of every class, flattened, in the order {@link #classes} gives and each class's own
+     * field order within that.
+     *
+     * <p>Flat rather than nested because every caller so far groups it differently, and a list that
+     * carries its class on each row can be grouped without being rebuilt.
+     */
+    public static List<ColumnOfClass> columnsOf(Object dataSourceId) {
+        List<ColumnOfClass> columns = new java.util.ArrayList<>();
+        for (DomainClass domainClass : classes(dataSourceId))
+            columns.addAll(columnsOf(domainClass));
+        return List.copyOf(columns);
+    }
+
+    /** The same for one class. */
+    public static List<ColumnOfClass> columnsOf(DomainClass domainClass) {
+        List<ColumnOfClass> columns = new java.util.ArrayList<>();
+        for (DomainField field : domainClass.getFields())
+            columns.add(new ColumnOfClass(domainClass.getName(), domainClass.getSqlTableName(),
+                                          domainClass.getIdColumnName(), field.getName(),
+                                          field.getSqlColumnName(),
+                                          field.getExpressionDefinition() != null,
+                                          field.getForeignClass() == null
+                                          ? null : field.getForeignClass().getName()));
+        return List.copyOf(columns);
+    }
+
     /** One field as the four columns of {@link #FIELD_HEADERS}. */
     public static String[] describe(DomainField field) {
         return new String[]{

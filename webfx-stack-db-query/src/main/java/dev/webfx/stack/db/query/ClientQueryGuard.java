@@ -100,6 +100,25 @@ public final class ClientQueryGuard {
         ClientQueryGuard.inspector = inspector;
     }
 
+    private static volatile boolean readsWithoutPolicyAllowed;
+    private static volatile boolean noPolicyReported;
+
+    /**
+     * Declares that this application has no client read rules at all, so a client DQL read with no read policy
+     * registered may run. Without this call such a read is REFUSED.
+     *
+     * <p>The default is the other way round because of how the rules arrive: an application registers its read
+     * policy from a boot job, and a job that never runs — its plugin missing from the executable, which a
+     * hand-maintained module list makes easy — leaves no trace but this registry being empty. "Nothing is
+     * registered" then meant "every client may read everything", on a server that otherwise booted and served
+     * normally. (A job that runs and THROWS now stops the server; this is the case that boot check cannot see.)
+     * An application with nothing to protect says so here, explicitly, from the same place it would otherwise
+     * have registered a policy.
+     */
+    public static void allowClientReadsWithoutPolicy() {
+        readsWithoutPolicyAllowed = true;
+    }
+
     /** Why this client query must not run, or null when it may. */
     public static String refusalReason(QueryArgument argument) {
         String refusal = decide(argument);
@@ -126,6 +145,17 @@ public final class ClientQueryGuard {
             if (ClientReadInspectionRegistry.isInspectingRead())
                 ClientReadInspectionRegistry.notifyUndescribableStatement(argument.getStatement());
             return RAW_SQL_REFUSED;
+        }
+        // No read policy, and the application has not said it needs none: refused. See
+        // allowClientReadsWithoutPolicy for why silence is no longer consent.
+        if (!readsWithoutPolicyAllowed && !ProtectedEntityReadRegistry.hasPolicy()) {
+            if (!noPolicyReported) {
+                noPolicyReported = true;
+                Console.log("🛑 No client read policy is registered — REFUSING every client read. The job that"
+                            + " registers it did not run (is its plugin in this executable?). An application with"
+                            + " no read rules calls ClientQueryGuard.allowClientReadsWithoutPolicy().");
+            }
+            return UNCHECKABLE_REFUSED;
         }
         Inspector i = inspector;
         if (i == null)

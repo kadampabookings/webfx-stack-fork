@@ -5,6 +5,7 @@ import dev.webfx.platform.async.Future;
 import dev.webfx.platform.conf.Config;
 import dev.webfx.platform.conf.ConfigLoader;
 import dev.webfx.stack.com.bus.Bus;
+import dev.webfx.stack.com.bus.BusHook;
 import dev.webfx.stack.com.bus.BusService;
 import dev.webfx.stack.com.bus.call.BusCallModuleBooter;
 import dev.webfx.stack.com.bus.call.BusCallService;
@@ -251,9 +252,31 @@ public final class ClientRuntime implements AutoCloseable {
      * <p>So the registrations are made here, at the one moment a command has turned out to need a server, from
      * the addresses' own shared constants rather than from a copy of their format.
      *
-     * <p><b>Once, for the current run id.</b> A browser client re-registers on every reconnect because it
-     * lives for hours; this process signs in once and exits. A run id that changed mid-run would leave the
-     * client listening at the previous address, which is worth knowing and is not worth a listener here.
+     * <h3>On every connection, not once — the window's and the REPL's bug</h3>
+     *
+     * <p>This used to register once, on the reasoning that a one-shot command signs in and exits while a
+     * browser client lives for hours and reconnects. The WINDOW and the REPL are the browser's case and not
+     * the command's: both hold one connection open for a whole session, and a server restart — a deploy, or a
+     * developer restarting a local server — closes it.
+     *
+     * <p>A close takes the registration with it. {@code SimpleBus.onClose} calls {@code clearHandlers()},
+     * which empties the REMOTE handler map, and {@code NetworkBus.onClose} clears {@code handlerCount}; so
+     * when {@code ReconnectBus} dials again a second or two later, its re-registration loop has nothing left
+     * to re-send. That loop is not dead code — it covers an address subscribed WHILE the socket was down,
+     * whose {@code register} frame was dropped rather than queued — but it cannot restore what the close
+     * wiped. The bus reconnects, the window logs "✅ Bus open", and the next sign-in is refused with
+     * {@code Server error: No handlers for address busCallService/client/…} <i>after</i> the password has
+     * been accepted. Nothing but restarting the whole program cleared it.
+     *
+     * <p>The applications never had this: {@code PushClientService}'s static initializer installs a
+     * {@code BusHook} that calls {@code listenServerPushCalls()} on every {@code handleOpened}. This is that
+     * hook, written here for the reason the section above gives. The PING endpoint stays a one-off because it
+     * is a LOCAL registration, which a close does not clear — registering it again would leave two handlers
+     * answering one ping.
+     *
+     * <p><b>The run id is a process constant</b> ({@code ClientSideStateSession.RUN_ID} is a {@code static
+     * final} uuid), so the address re-registered after a reconnection is the same one the server was pushing
+     * to before it.
      */
     private static void listenForServerPushes() {
         String runId = ClientSideStateSession.getInstance().getRunId();
@@ -262,6 +285,14 @@ public final class ClientRuntime implements AutoCloseable {
                 "This client has no run id, so the server would have no address to deliver a session to."
                 + " Signing in would fail with 'No handlers for address busCallService/client/null' after the"
                 + " password had already been accepted. Refusing before that happens.");
+        String clientAddress =
+            ClientPushBusAddressesSharedByBothClientAndServer.computeClientBusCallServiceAddress(runId);
+        // The client's own address, which is what the server's push is actually addressed to. On this
+        // connection now, and on every later one through the hook below.
+        listenAtClientAddress(clientAddress);
+        if (reconnectHookInstalled)
+            return;
+        reconnectHookInstalled = true;
         // The ping endpoint, as PushClientService registers it — but SILENT, unlike that one.
         //
         // It was logged at first, on the reasoning that a tool whose subject is what the server does to a
@@ -270,15 +301,68 @@ public final class ClientRuntime implements AutoCloseable {
         // per invocation — 44 lines across a 22-probe sweep. PushClientService logs it because a browser
         // client connects once and lives for hours; a one-shot command connects, asks one question and exits.
         //
-        // Anything OTHER than a ping would arrive at the run's own address below, not here, and that one is a
+        // Anything OTHER than a ping would arrive at the run's own address above, not here, and that one is a
         // bus entry point whose calls are dispatched to real endpoints rather than swallowed.
+        //
+        // ONCE, unlike the address above: this is a LOCAL registration, and a close clears only the remote
+        // handler map (SimpleBus.clearHandlers), so a second one would answer every ping twice.
         Function<Object, Object> pingListener = argument -> null;
         BusCallService.registerBusCallEndpoint(
             ClientPushBusAddressesSharedByBothClientAndServer.PUSH_PING_CLIENT_LISTENER_SERVICE_ADDRESS,
             pingListener);
-        // And the client's own address, which is what the server's push is actually addressed to.
-        BusCallService.listenBusEntryCalls(
-            ClientPushBusAddressesSharedByBothClientAndServer.computeClientBusCallServiceAddress(runId));
+        // ADDED rather than set: ReconnectBus holds its own hook in that slot — the one that re-sends live
+        // registrations and drains queued messages — and setHook would displace it.
+        BusService.bus().addHook(new BusHook() {
+            @Override
+            public void handleOpened() {
+                listenAtClientAddress(clientAddress);
+            }
+
+            @Override
+            public void handlePostClose() {
+                // The close has just emptied the remote handler map, so this run no longer holds anything
+                // at that address however recently it registered.
+                forgetClientAddressRegistration();
+            }
+        });
+    }
+
+    /**
+     * Whether the hook above is in place; it is installed once and lives as long as the bus does.
+     *
+     * <p>Volatile because {@link #connect} runs on whichever thread a command or a window button is on, and
+     * the hook runs on the scheduler thread that reconnects.
+     */
+    private static volatile boolean reconnectHookInstalled;
+
+    /** Whether this run holds a handler at the client address on the CURRENT connection. */
+    private static boolean listeningAtClientAddress;
+
+    /**
+     * Registers at most one handler at the client address per connection.
+     *
+     * <p>The guard is not belt and braces. A command reaches {@code connectNow} whenever the bus it was
+     * handed had closed, so the hook above and this are two ways into the same registration, on two threads
+     * — the scheduler's, which reconnects, and whichever one a command or a window button is on. A push the
+     * client answered TWICE is worse than one it answered late: the server takes the second reply for one it
+     * never asked for.
+     *
+     * <p>Synchronized rather than ordered, because the two cannot be ordered: {@code SimpleBus.onOpen} sets
+     * its open flag before it calls the hooks, so {@code awaitOpen} can return between those two statements.
+     * Either caller may be first and the other then finds the work done. The remaining case — a close landing
+     * between {@code awaitOpen} and this call — leaves the registration in a map the close had already
+     * emptied, and {@code ReconnectBus} re-sends exactly that on the next open: its loop is for addresses
+     * subscribed while the socket was down.
+     */
+    private static synchronized void listenAtClientAddress(String clientAddress) {
+        if (listeningAtClientAddress)
+            return;
+        listeningAtClientAddress = true;
+        BusCallService.listenBusEntryCalls(clientAddress);
+    }
+
+    private static synchronized void forgetClientAddressRegistration() {
+        listeningAtClientAddress = false;
     }
 
     /**

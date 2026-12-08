@@ -139,6 +139,24 @@ public class ParameterNumberingCheck {
         checkRefused("? and a name across the branches of a union subquery are refused",
                 "select id from Document where person in (select id from Document where event=? union select id from Document where ref=?r)");
 
+        // NOT IN compiles to `x not in ...` - and to `x<>all($n)` for a bare array parameter - and its
+        // operand takes its slots from the statement's allocator like any other.
+        check("not in a subquery: the name is outside it, the maximum inside",
+                "select id from Document where ref=?r and person not in (select id from Document where event=$1)",
+                "where t1.\"ref\"=$2 and t1.person not in (select tt1.id from document as tt1 where tt1.event=$1)", "[r]", 1);
+        check("not in a union subquery",
+                "select id from Document where person not in (select id from Document where ref=?r union select id from Document where cart=$1)",
+                "where t1.person not in ((select tt1.id from document as tt1 where tt1.\"ref\"=$2) union (select tt1.id from document as tt1 where tt1.cart=$1))", "[r]", 1);
+        check("not in a bare parameter is membership of the array, negated",
+                "select id from Document where person not in $1 and ref=?r",
+                "where t1.person<>all($1) and t1.\"ref\"=$2", "[r]", 1);
+        check("not in a list",
+                "select id from Document where person not in ($2, $1, 7) and ref=?r",
+                "where t1.person not in ($2, $1, 7) and t1.\"ref\"=$3", "[r]", 2);
+        check("? is counted through a not in",
+                "select id from Document where event=? and person not in (select id from Document where event=?)",
+                "where t1.event=$1 and t1.person not in (select tt1.id from document as tt1 where tt1.event=$2)", "[]", 0);
+
         // THE UNNAMED `?`. It had a counter of its own, per root, beside the list of names - so it collided
         // with a name in the same statement (`event=$1 and "ref"=$1` for `event=? and ref=?r`), and with
         // itself across the roots of one statement (each union branch and CTE body counted from 1).

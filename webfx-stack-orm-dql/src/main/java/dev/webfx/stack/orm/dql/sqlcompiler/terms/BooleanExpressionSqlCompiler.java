@@ -12,7 +12,7 @@ public final class BooleanExpressionSqlCompiler extends BinaryExpressionSqlCompi
 
     public BooleanExpressionSqlCompiler() {
         super(And.class, Equals.class, GreaterThan.class, GreaterThanOrEquals.class,
-                In.class, LessThan.class, LessThanOrEquals.class, Like.class, NotEquals.class, NotLike.class, Or.class,
+                In.class, LessThan.class, LessThanOrEquals.class, Like.class, NotEquals.class, NotIn.class, NotLike.class, Or.class,
                 All.class, Any.class);
     }
 
@@ -43,14 +43,16 @@ public final class BooleanExpressionSqlCompiler extends BinaryExpressionSqlCompi
         // A server term that supplies MANY values is an array parameter too - it compiles to a bound
         // parameter exactly as a named one does, and `in` over it means the same thing. Asked of the term
         // rather than assumed of all of them, because `x in CALLER_PERSON` is a scalar comparison.
-        boolean inArrayParameter = e instanceof In && (right instanceof ParameterReference
+        // `x not in $1` is the same over the same array, negated: `x<>all($1)`.
+        boolean membership = e instanceof In || e instanceof NotIn;
+        boolean inArrayParameter = membership && (right instanceof ParameterReference
             || right instanceof Call<?> call && call.getFunction() instanceof ServerParameterFunction<?> serverParameter
                && serverParameter.isArrayValued());
-        o.build.prepareAppend(o.clause, inArrayParameter ? "=any(" : getSqlSeparator(e, o));
+        o.build.prepareAppend(o.clause, inArrayParameter ? (e instanceof In ? "=any(" : "<>all(") : getSqlSeparator(e, o));
         boolean lowerRightPrecedence = !inArrayParameter && getSqlPrecedenceLevel(right) < e.getPrecedenceLevel();
         if (lowerRightPrecedence)
             sb.append('(');
-        if (e instanceof In) {
+        if (membership) {
             o = o.changeReadForeignFields(false); /* stop reading foreign fields with in (select ...) since only 1 field must be present */
             if (right instanceof ExpressionArray)
                 o = o.changeSeparator(", ");

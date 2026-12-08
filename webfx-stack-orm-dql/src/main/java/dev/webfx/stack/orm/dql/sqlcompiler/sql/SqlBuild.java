@@ -504,6 +504,11 @@ public final class SqlBuild {
         recordLogicalAlias(cteName, tableAlias);
     }
 
+    /** Whether the rows at this SQL alias are a CTE's - what its body returned - rather than a table's. */
+    private boolean readsCte(String sqlAlias) {
+        return cteAliasTableNames != null && cteAliasTableNames.containsKey(sqlAlias);
+    }
+
     /** Adds a CTE, read by name, to the FROM clause. See {@link FromEntry#CTE_REFERENCE}. */
     public void registerCteFromTable(String cteName, Object domainClass, String tableAlias, CompilerDomainModelReader modelReader) {
         if (tableAlias != null)
@@ -657,6 +662,18 @@ public final class SqlBuild {
 
     private String addJoinCondition2(String table1Alias, String column1Name, String table2Alias, String table2Name, String column2Name, boolean leftOuter, Object table2DomainClass, CompilerDomainModelReader modelReader) {
         table1Alias = getSqlAlias(table1Alias, this);
+        // SECURITY. A join is admitted on the strength of the row it starts from: it is not tier-checked,
+        // and a class reached only through its owner has no scope condition of its own, because the foreign
+        // key of a row the caller may read is the authorization. A CTE's row gives that assurance only for a
+        // column its body selected from the table as it stands. Any other is the body's to name
+        // (`select id, 5 as cart_id from Document`), or a union's to fill by position, and `cart.uuid` read
+        // from such a row would join whichever cart the caller chose. So for a scoped caller a path may start
+        // from a CTE's row on the table's own columns and no others; the rest is followed inside the body,
+        // which is a select of the real table (`select id, cart.uuid as u from Document`). (History: H-16.)
+        if (readsCte(table1Alias) && getScopeToken() != null && !isCompilingScopeCondition()
+                && !context.isCteTableColumn(cteAliasTableNames.get(table1Alias), column1Name))
+            throw new IllegalArgumentException("A path cannot start from the column '" + column1Name + "' of a CTE's row (to "
+                + table2Name + "): the CTE's body does not select it from the table as it stands - follow the path inside the body and select its result there");
         // LinkedHashMap: joins are emitted in the FROM clause in REGISTRATION order (select-clause
         // joins first, where-clause joins last). This matters for queries with more relations than
         // join_collapse_limit (8): only the first syntactic relations are freely reorderable by the
@@ -758,6 +775,13 @@ public final class SqlBuild {
      * the condition is ANDed after it, so its parameters are numbered after it too.
      */
     public String admitRoot(CompilerDomainModelReader modelReader) {
+        // A select OF a CTE (`with a as (...) select ... from a`) reads the CTE's rows, not the table's: its
+        // root enters as the CTE reference it is, like a CTE named after a comma. Admitted as a ROOT, the
+        // entity's scope condition was compiled against the CTE's row, which holds only the columns its body
+        // selected - `"cte:a" as t1 where t1.person_id in (...)` over a body that selected `id` - and Postgres
+        // answered 42703 to every scoped caller. (History: H-16.)
+        if (readsCte(tableAlias))
+            return admitToFrom(FromEntry.CTE_REFERENCE, selectDomainClass, tableAlias, modelReader);
         // No class or alias to pass: they are this build's own, so the table asked about is the table read.
         return admitToFrom(FromEntry.ROOT, selectDomainClass, tableAlias, modelReader);
     }
