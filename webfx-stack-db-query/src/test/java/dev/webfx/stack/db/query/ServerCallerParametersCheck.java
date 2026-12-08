@@ -35,6 +35,11 @@ public class ServerCallerParametersCheck {
         ServerCallerParameters.registerResolver(name ->
             "caller.person".equals(name) ? (Object) 101 : "caller.account".equals(name) ? (Object) 202 : null);
 
+        // This check is about parameter NAMES, not about read policies: an ordinary client read must pass the guard
+        // here, which since 2026-12-08 it does only once a read policy is registered or the application declares it
+        // has none. The second, so no policy's verdict is mixed into what is asserted below.
+        ClientQueryGuard.allowClientReadsWithoutPolicy();
+
         QueryArgument plain = argument("select id from Document d where event=$1", 7);
         check("a statement naming no caller term is untouched", ServerCallerParameters.attach(plain) == plain);
 
@@ -44,10 +49,10 @@ public class ServerCallerParametersCheck {
         // value is bound as null and matches nothing, where a name left off entirely would be a term the
         // binding seam cannot resolve and would refuse the whole statement by name.
         check("the caller's own values are appended, in reserved-name order",
-              Arrays.equals(attached.getParameters(), new Object[]{7, 101, 202, null, null}));
+              Arrays.equals(attached.getParameters(), new Object[]{7, 101, 202, null, null, null}));
         check("and named, so the binding seam can find them",
               Arrays.equals(attached.getParameterNames(), new String[]{"caller.person", "caller.account",
-                  "caller.grantedEvents", "caller.grantedOrganizations"}));
+                  "caller.grantedEvents", "caller.grantedOrganizations", "caller.cartUuid"}));
         check("the caller's positional values are left where they were",
               attached.getParameters()[0].equals(7));
 

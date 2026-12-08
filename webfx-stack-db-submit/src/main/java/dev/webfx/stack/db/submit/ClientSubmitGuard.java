@@ -147,6 +147,20 @@ public final class ClientSubmitGuard {
         ClientSubmitGuard.writePolicy = policy;
     }
 
+    private static volatile boolean writesWithoutPolicyAllowed;
+    private static volatile boolean noPolicyReported;
+
+    /**
+     * Declares that this application has no client write rules at all, so a client DQL write with no write policy
+     * registered may run. Without this call such a write is REFUSED — for the reason
+     * {@code ClientQueryGuard.allowClientReadsWithoutPolicy} gives for reads: the rules are registered by a boot
+     * job, and a job that never runs leaves nothing behind but this guard being empty, which used to mean that
+     * every client could write everything.
+     */
+    public static void allowClientWritesWithoutPolicy() {
+        writesWithoutPolicyAllowed = true;
+    }
+
     /** Whether a write policy is registered — an inspector then reports every write, not only guarded ones. */
     public static boolean hasWritePolicy() {
         return writePolicy != null;
@@ -233,6 +247,17 @@ public final class ClientSubmitGuard {
         }
         Inspector i = inspector;
         WritePolicy policy = writePolicy;
+        // No write policy, and the application has not said it needs none: refused. See
+        // allowClientWritesWithoutPolicy for why silence is no longer consent.
+        if (policy == null && !writesWithoutPolicyAllowed) {
+            if (!noPolicyReported) {
+                noPolicyReported = true;
+                Console.log("🛑 No client write policy is registered — REFUSING every client write. The job that"
+                            + " registers it did not run (is its plugin in this executable?). An application with"
+                            + " no write rules calls ClientSubmitGuard.allowClientWritesWithoutPolicy().");
+            }
+            return refused(argument, UNCHECKABLE_REFUSED);
+        }
         if (i == null)
             // Fail CLOSED once something has been declared: a deployment that says a column must never be written
             // by a client, or has rules about rows, but has nothing able to read a statement, must refuse rather
