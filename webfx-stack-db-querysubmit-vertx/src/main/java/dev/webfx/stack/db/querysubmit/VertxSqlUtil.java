@@ -120,21 +120,64 @@ final class VertxSqlUtil {
         return rsb.build();
     }
 
+    /**
+     * The WebFX result of a submit, including how many rows it actually affected.
+     *
+     * <p><b>The row count was the LENGTH OF THE ROWSET CHAIN until 2026-12-09</b>, which is one for a
+     * single statement whatever that statement did: an UPDATE touching 785 rows reported 1, and so did
+     * one touching none. Vert.x's own {@code SqlResult.rowCount()} — "the count of affected rows" — was
+     * never asked. It is summed across the chain now, so a multi-statement submit answers for all of its
+     * statements and a single one answers for itself.
+     *
+     * <p>Five places in Modality and KBS were written around the old value and say so in their own
+     * comments: a retention sweep that counted with a separate query first, after reporting that it had
+     * deleted a row every hour while deleting nothing; the credential stores whose lowercase
+     * {@code " returning id"} is load-bearing because generated keys were the only observable outcome;
+     * and the invite-token, member-claim and sign-in-restriction stores. Every one of those workarounds
+     * is still correct and none was removed here — they now cost a round trip they no longer need, which
+     * is a cheaper thing to be wrong about than a changed auth or erasure path.
+     *
+     * <p>Nothing in this repository read the old number: every {@code getRowCount()} in Modality and KBS
+     * is on a {@code QueryResult}, and {@code SubmitChangesResult.getRowCount()} has no callers. The
+     * first thing to DISPLAY it rather than route around it was the read-scope CLI window, which is how
+     * this was found.
+     */
     static SubmitResult toWebFxSubmitResult(RowSet<Row> rows, SubmitArgument submitArgument) {
         int rowCount = 0;
         List<Object> generatedKeys = null;
         if (submitArgument.returnGeneratedKeys() || submitArgument.getStatement().contains(" returning "))
             generatedKeys = new ArrayList<>();
-        for (; rows != null; rows = rows.next(), rowCount++) {
+        for (; rows != null; rows = rows.next()) {
+            rowCount += rows.rowCount();
             if (generatedKeys != null) {
                 // The " returning " detection above is a substring match, so it can misfire on
                 // statements that merely CONTAIN the word without returning rows (e.g. a CREATE
                 // FUNCTION whose PL/pgSQL body has an INSERT ... RETURNING — found by the V0003
                 // boot migration), and a genuine RETURNING can also affect zero rows. An empty
-                // row set must contribute no key rather than throw NoSuchElementException.
-                var iterator = rows.iterator();
-                if (iterator.hasNext())
-                    generatedKeys.add(iterator.next().getValue(0));
+                // row set must contribute no key rather than throw NoSuchElementException, which
+                // a for-each gives for free.
+                //
+                // EVERY row, not just the first of each set (fixed 2026-12-09). The old code took
+                // one key per RowSet and looked right, because the case it was written for is a
+                // GROUPED batch: EntityChangesToSubmitBatchGenerator.groupIdenticalStatements
+                // merges identical inserts into one statement run with N tuples, Vert.x answers
+                // with a chain of N row sets holding one row each, and getGeneratedKeyIndexShift
+                // hands each new entity its position in that chain as its key index. One row per
+                // tuple, one key per tuple — and that still holds here, in the same order.
+                //
+                // What it got wrong is a SINGLE statement whose one row set holds several rows:
+                // `update ... returning id` matching three rows yielded an array of length one.
+                // DataProtectionGrantAlert.claimedIds asks for exactly that list and was quietly
+                // receiving at most one id per set.
+                //
+                // Two things this does NOT change. An empty row set contributes no key and so
+                // still shifts the indexes of everything after it in a grouped batch — a
+                // pre-existing trap, not a new one. And a batched statement whose tuples each
+                // affect more than one row now yields more keys than tuples, so a
+                // GeneratedKeyReference into it resolves differently; nothing generates such a
+                // statement today, because UpdateStore only ever emits single-row inserts.
+                for (Row row : rows)
+                    generatedKeys.add(row.getValue(0));
             }
         }
         return new SubmitResult(rowCount, generatedKeys == null ? null : generatedKeys.toArray());
