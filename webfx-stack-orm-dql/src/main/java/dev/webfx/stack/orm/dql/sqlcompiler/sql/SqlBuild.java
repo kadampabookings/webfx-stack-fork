@@ -270,7 +270,9 @@ public final class SqlBuild {
             return compilingTableAlias;
         String tableName = modelReader.getDomainClassSqlTableName(domainClass);
         for (Map.Entry<String, String> entry : tableAliases.entrySet()) {
-            if (tableName.equals(entry.getValue()))
+            // A join a scope rule made carries no scope of its own until the statement reaches it through
+            // addJoinCondition2; a lookup by table name must not hand its alias to the statement before that.
+            if (tableName.equals(entry.getValue()) && (isCompilingScopeCondition() || !unadmittedJoinAliases.contains(entry.getKey())))
                 return entry.getKey();
         }
         if (parent != null)
@@ -481,7 +483,7 @@ public final class SqlBuild {
     private void appendJoinsRecursively(String tableAlias, StringBuilder sb) {
         Map<Join, Join> tableJoins = joins.get(tableAlias);
         if (tableJoins == null) return;
-        Join.appendJoins(tableJoins, sb);
+        Join.appendJoins(tableJoins, sb, this);
         for (Join join : tableJoins.keySet())
             appendJoinsRecursively(join.table2Alias, sb);
     }
@@ -684,12 +686,50 @@ public final class SqlBuild {
         if (existingJoin != null) {
             join = existingJoin;
             join.leftOuter &= leftOuter;
+            // A join a scope condition registered was admitted with NO scope of its own (nothing is asked
+            // inside a condition - admitToFrom). Reused by the STATEMENT, it would let the statement read that
+            // table's columns without the table's own rule: Attendance's rule joins document, and
+            // `select documentLine.document.person ...` would read the booking unscoped. So the first time the
+            // statement reaches it, it is admitted as the statement's join would have been.
+            //
+            // Its condition is NOT written in its own ON: it may read a join the rule registered after it (the
+            // DocumentLine rule of a document_line the Attendance rule joined reads the document joined next),
+            // and an ON may only read what precedes it - `missing FROM-clause entry`, H-07 again, caught by
+            // Postgres on the corpus. So it goes where everything the rule joined is visible: inside a group,
+            // in the group's ON; joined by a root's rule, in the WHERE. Either way the row is excluded when the
+            // table's rule refuses it - stricter than a statement's own left join, never wider.
+            if (!join.admittedForStatement && !isCompilingScopeCondition()) {
+                join.admittedForStatement = true;
+                unadmittedJoinAliases.remove(join.table2Alias);
+                int sequenceBefore = joinSequence;
+                String predicate = admitToFrom(FromEntry.JOIN, table2DomainClass, join.table2Alias, modelReader);
+                if (joinSequence != sequenceBefore) {
+                    if (join.nestedIn != null)
+                        throw new IllegalStateException("The scope condition of " + table2Name + " navigates, and " + table2Name
+                            + " is reached here through a join another scope condition made: write one of the two rules as a subquery");
+                    nestJoinsRegisteredSince(sequenceBefore, join);
+                }
+                if (predicate != null) {
+                    if (join.nestedIn != null) {
+                        if (join.nestedIn.groupPredicates == null)
+                            join.nestedIn.groupPredicates = new java.util.ArrayList<>();
+                        join.nestedIn.groupPredicates.add(predicate);
+                    } else
+                        andWhere(predicate); // the guarded form: a rendered WHERE refuses it rather than drop it
+                }
+            }
         } else {
             join.table2Alias = generateAlias(true);
             tableAliases.put(join.table2Alias, table2Name);
             orderedAliases.add(join.table2Alias);
+            join.sequence = ++joinSequence;
+            join.admittedForStatement = !isCompilingScopeCondition();
+            if (!join.admittedForStatement)
+                unadmittedJoinAliases.add(join.table2Alias);
+            int sequenceBefore = joinSequence;
             join.scopePredicate = admitToFrom(FromEntry.JOIN, table2DomainClass, join.table2Alias, modelReader);
             table1Joins.put(join, join);
+            nestJoinsRegisteredSince(sequenceBefore, join);
         }
         if (table2Alias == null)
             recordLogicalAlias(join.table2Alias, join.table2Alias);
@@ -806,34 +846,33 @@ public final class SqlBuild {
         Expression<?> condition = dev.webfx.stack.orm.dql.sqlcompiler.ClientReadScope.conditionFor(domainClass, getScopeToken());
         if (condition == null)
             return null;
-        // A scope condition that NAVIGATES - a dot path on the scoped entity - registers a join while it is
-        // being compiled, and is refused by name: a scope condition is meant to be a local test on the row
-        // it scopes, and the hop belongs in a subquery.
+        // A scope condition that NAVIGATES - a dot path on the scoped entity - registers joins while it is
+        // being compiled. It is allowed, at both points, and each point writes it so Postgres can read it:
         //
-        // Reached by a join, the navigated join would be appended AFTER the join whose ON clause references it:
+        // AT A SELECT ROOT the joins are registered before the WHERE that reads them, and are written after
+        // the root like any other; a join the statement already made for the same foreign key is reused
+        // rather than repeated (Join.equals).
+        //
+        // REACHED BY A JOIN, the condition goes in that join's ON, and its joins used to be written AFTER it:
         //     join message j2 on j2.id=r.message_id and (j4.viewer_person_id=$3)
         //     join conversation j4 on j4.id=j2.conversation_id
-        // which Postgres rejects with `missing FROM-clause entry for table "j4"` - failing closed, but at
-        // execution, with a syntax-shaped error. Pinned by ChatReadScopeCheck's last case. (History: H-07.)
+        // which Postgres rejects with `missing FROM-clause entry for table "j4"`. (History: H-07.) That is why
+        // this was refused until 2026-12-09. They are now written INSIDE a parenthesised group with the
+        // scoped table, inner-joined, so the ON reads only what the group already holds:
+        //     join (message j2 join conversation j4 on j4.id=j2.conversation_id) on j2.id=r.message_id and (j4.viewer_person_id=$3)
+        // and a missing hop excludes the row (under a left join: nulls its columns), never admits it.
+        // addJoinCondition2 marks them (nestJoinsRegisteredSince); Join.appendTo writes the group.
         //
-        // At a select root it compiles to valid and correct SQL, and is refused anyway, because allowing it
-        // there and refusing it at a join is the worse of both: a rule that navigates would pass every test
-        // whose statement reads the entity as a root and throw the first time some other statement joins it.
-        // It is also the expensive shape: a join added to EVERY read of the entity, evaluated per row.
-        //
-        // Counted rather than detected by re-entry: the nested registration returns at the first line of
-        // admitToFrom, so the join map growing is the only evidence that the condition left its row.
-        int joinCountBefore = countJoins();
+        // Why allow it: a hop written as a subquery makes Postgres build the caller's whole granted set
+        // before joining - a back office's whole-event attendance read took 3-10 s against 0.13-0.8 s
+        // unscoped, where the path form took 0.18 s (staging, event 480, 428,370 rows, 2026-12-09).
         Object previousClass = getCompilingClass();
         String previousAlias = getCompilingTableAlias();
         CompilationContext.ScopeRow previousScopeRow = context.enterScopeCondition(domainClass, sqlAlias);
         try {
             setCompilingClass(domainClass);
             setCompilingTableAlias(sqlAlias);
-            String conditionSql = compileToScratchSqlText(condition, modelReader);
-            if (countJoins() != joinCountBefore)
-                throw new IllegalStateException(NAVIGATING_SCOPE_REFUSED + (entry == FromEntry.ROOT ? " (at the select root)" : " (reached by a join)"));
-            return conditionSql;
+            return compileToScratchSqlText(condition, modelReader);
         } finally {
             context.exitScopeCondition(previousScopeRow);
             setCompilingClass(previousClass);
@@ -841,23 +880,60 @@ public final class SqlBuild {
         }
     }
 
-    /**
-     * Refused wherever a scope condition is injected - a select root and a join - in one wording so a single log filter catches either. The suffix
-     * says which point refused it; the sentence that matters is the same.
-     */
-    public static final String NAVIGATING_SCOPE_REFUSED =
-        "A data scope condition must not navigate to another entity: compiling one registered a further join."
-        + " Express the hop as a subquery instead, so the scoped row contributes one local column.";
+    /** Joins registered on this build so far, numbering each - see {@link Join#sequence}. */
+    private int joinSequence;
+    private final java.util.Set<String> unadmittedJoinAliases = new java.util.HashSet<>(); // joins a rule made, not yet reached by the statement
 
     /**
-     * Joins registered on THIS build, across every table alias. No streams: this compiles to JavaScript.
-     *
+     * Marks the joins registered after {@code sequenceBefore} as belonging inside {@code owner}'s group:
+     * they were registered while its scope condition compiled. Every one of them must hang off the owner's
+     * row or off another of them - a condition navigates from the row it scopes - and anything else is
+     * refused rather than written somewhere Postgres would reject or, worse, accept with another meaning.
+     * No streams: this compiles to JavaScript.
      */
-    private int countJoins() {
-        int count = 0;
+    private void nestJoinsRegisteredSince(int sequenceBefore, Join owner) {
+        if (joinSequence == sequenceBefore)
+            return;
+        java.util.Set<String> reachable = new java.util.HashSet<>();
+        reachable.add(owner.table2Alias);
+        // Registered depth-first, each hop after the one it starts from, so one pass in sequence order suffices.
+        for (int seq = sequenceBefore + 1; seq <= joinSequence; seq++)
+            for (Map<Join, Join> tableJoins : joins.values())
+                for (Join join : tableJoins.keySet())
+                    if (join.sequence == seq) {
+                        if (!reachable.contains(join.table1Alias))
+                            throw new IllegalStateException("A data scope condition registered a join that does not start from the row it scopes ("
+                                + join.table1Alias + "." + join.column1Name + " -> " + join.table2Name + ")");
+                        join.nestedIn = owner;
+                        reachable.add(join.table2Alias);
+                    }
+    }
+
+    /** Whether a scope condition of this join registered joins of its own, to be written inside its group. */
+    private boolean hasNestedJoins(Join owner) {
         for (Map<Join, Join> tableJoins : joins.values())
-            count += tableJoins.size();
-        return count;
+            for (Join join : tableJoins.keySet())
+                if (join.nestedIn == owner)
+                    return true;
+        return false;
+    }
+
+    /**
+     * Writes, inside {@code owner}'s group, the joins its scope condition registered from {@code alias} and
+     * from the joins they reach. Always INNER: the condition needs every hop to admit the row, and a hop that
+     * is missing must exclude it, never let it through with a null.
+     */
+    private void appendNestedJoins(String alias, Join owner, StringBuilder sb) {
+        Map<Join, Join> tableJoins = joins.get(alias);
+        if (tableJoins == null)
+            return;
+        for (Join join : tableJoins.keySet())
+            if (join.nestedIn == owner) {
+                sb.append(" join ").append(join.table2Name).append(' ').append(join.table2Alias)
+                  .append(" on ").append(join.table2Alias).append('.').append(join.column2Name).append('=')
+                  .append(join.table1Alias).append('.').append(join.column1Name);
+                appendNestedJoins(join.table2Alias, owner, sb);
+            }
     }
 
     private static final class Join {
@@ -872,6 +948,24 @@ public final class SqlBuild {
         boolean leftOuter;
         /** The data-scope condition for the joined table, already SQL, or null. */
         String scopePredicate;
+        /**
+         * The scoped join this join was registered for, when the scope condition of that join navigated
+         * (see {@link SqlBuild#compileScopeCondition}); null for a join of the statement's own. Such a join is
+         * written INSIDE its owner's parenthesised group, never at the place its table alias would put it.
+         */
+        Join nestedIn;
+        /** Registration order on this build: what tells the joins a scope condition registered from the others. */
+        int sequence;
+        /**
+         * Whether this join was admitted as the STATEMENT's - asked for its scope condition. False for a join
+         * registered while a scope condition compiled, until the statement reaches it (addJoinCondition2).
+         */
+        boolean admittedForStatement;
+        /**
+         * The scope conditions of joins inside this join's group that the statement reached after a rule made
+         * them (addJoinCondition2), written in this join's ON where the whole group is visible.
+         */
+        java.util.List<String> groupPredicates;
 
         private Join(String table1Alias, String column1Name, String table2Name, String column2Name, String table2Alias, boolean leftOuter) {
             this.table1Alias = table1Alias;
@@ -883,14 +977,32 @@ public final class SqlBuild {
         }
 
         void appendTo(StringBuilder sb) {
+            appendTo(sb, null);
+        }
+
+        /**
+         * Writes this join. When its scope condition navigated, the table and the joins the condition
+         * registered are written as ONE parenthesised group, {@code join (document_line j2 join document j3
+         * on ...) on j2.id=t1.document_line_id and (j3.event_id in ...)}, so the ON clause reads only tables
+         * already in scope - see {@link SqlBuild#compileScopeCondition}.
+         */
+        void appendTo(StringBuilder sb, SqlBuild build) {
             if (leftOuter)
                 sb.append(" left");
-            sb.append(" join ").append(table2Name).append(' ').append(table2Alias);
+            sb.append(" join ");
+            boolean grouped = build != null && build.hasNestedJoins(this);
+            if (grouped)
+                sb.append('(');
+            sb.append(table2Name).append(' ').append(table2Alias);
+            if (grouped) {
+                build.appendNestedJoins(table2Alias, this, sb);
+                sb.append(')');
+            }
             // `using` cannot carry an extra condition, so a scoped join is written with `on` instead. The
             // condition goes in the ON and not the WHERE deliberately: in the WHERE it would turn a left
             // outer join inner and delete the row, where in the ON the row survives with the joined columns
             // null. "The booking is yours to see, that person's details are not" — see the plan.
-            if (column1Name.equals(column2Name) && scopePredicate == null) // 'using' syntax when column names are identical
+            if (column1Name.equals(column2Name) && scopePredicate == null && groupPredicates == null && !grouped) // 'using' syntax when column names are identical
                 sb.append(" using ").append(column1Name);
             else { // 'on' syntax
                 sb.append(" on ").append(table2Alias).append('.').append(column2Name).append('=');
@@ -900,23 +1012,16 @@ public final class SqlBuild {
             }
             if (scopePredicate != null)
                 sb.append(" and (").append(scopePredicate).append(')');
+            if (groupPredicates != null)
+                for (String predicate : groupPredicates)
+                    sb.append(" and (").append(predicate).append(')');
         }
 
-        static void appendJoins(Map<Join, Join> joinMap, StringBuilder sb) {
+        static void appendJoins(Map<Join, Join> joinMap, StringBuilder sb, SqlBuild build) {
             if (joinMap != null)
                 for (Join join : joinMap.keySet())
-                    join.appendTo(sb);
-        }
-
-        static void appendNotYetAppendJoins(Map<Join, Join> joinMap, StringBuilder sb) {
-            if (joinMap != null)
-                for (Join join : joinMap.keySet()) {
-                    StringBuilder sb2 = new StringBuilder();
-                    join.appendTo(sb2);
-                    String s2 = sb2.toString();
-                    if (!sb.toString().contains(s2))
-                        sb.append(s2);
-                }
+                    if (join.nestedIn == null) // a nested join is written inside its owner's group
+                        join.appendTo(sb, build);
         }
 
         @Override
