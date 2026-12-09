@@ -87,7 +87,11 @@ public abstract class AuthorizationServerServiceProviderBase implements Authoriz
         Object userId = normalisedPrincipal(ThreadLocalStateHolder.getUserId());
         // The verified audience, not the client's claim: a front-office session claiming the back office would
         // otherwise be judged by back-office grants (StateAccessor.isEffectivelyBackoffice, 2026-10-22).
-        boolean backoffice = ThreadLocalStateHolder.isEffectivelyBackoffice();
+        // A caller with no principal presents no token, so isEffectivelyBackoffice() could only fall back to the
+        // client's own claim — and a signed-out visitor sending `backoffice: true` would be judged by the back-office
+        // operations open to everyone. Harmless while those are UI-only, but nothing keeps them so: no principal is
+        // never back office (2026-12-09). A server-built state keeps its flag; it carries a principal.
+        boolean backoffice = !LogoutUserId.isLogoutUserIdOrNull(userId) && ThreadLocalStateHolder.isEffectivelyBackoffice();
         Map<String, String> context = contextOf(operationAuthorizationRequest);
         java.util.function.Predicate<Map<String, String>> someContext = c.someContextFilter();
         Future<InMemoryAuthorizationRuleRegistry> registryFuture;
