@@ -111,6 +111,24 @@ public final class QueryParameters {
     }
 
     /**
+     * The values a WRITE binds, from the scan alone — never from the select compiler.
+     *
+     * <h3>Asking {@link #of} would be asking the one source that cannot answer</h3>
+     *
+     * <p>{@code of} goes to {@code parseAndCompileSelect}, which an {@code update} throws out of. It
+     * recovers by scanning, so the ANSWER is already right; what is wrong is the journey. The parser
+     * logs the failure before throwing, so every write a window binds prints a red parse error about a
+     * statement that is perfectly valid and is about to be sent. Scanning directly skips the attempt.
+     *
+     * <p>The names are null here and that is not a gap: a write binds by position, because
+     * {@code SubmitArgument} carries no parameter names. A {@code :name} in a write is refused
+     * elsewhere, by name, rather than being counted into a dialog that could not bind it.
+     */
+    public static Found ofWrite(String dql) {
+        return new Found(count(dql), null, null, false, problem(dql));
+    }
+
+    /**
      * Each name as the statement spelled it, for showing back to the operator.
      *
      * <p>The compiler answers with bare names — {@code fa} — because the prefix is syntax and not part of
@@ -158,6 +176,49 @@ public final class QueryParameters {
                 return true;   // and not merely the start of a longer name
         }
         return false;
+    }
+
+    /**
+     * The named parameters a statement SPELLS, found by looking rather than by compiling.
+     *
+     * <h3>Why looking, when there is a compiler right there</h3>
+     *
+     * <p>{@link #of} asks {@code parseAndCompileSelect}, which is a select's method. A write never
+     * reaches it: an {@code update} throws, {@code of} falls back to counting {@code $n} in the text,
+     * and a write's {@code :name} is invisible to the result. Invisible is the dangerous word — nothing
+     * asks for its value, so the statement goes out with a name nothing has bound.
+     *
+     * <p>The same scan as {@link #spelledWith}, read the other way round: there the name is known and
+     * the question is whether it is written that way; here the names are what is being collected. Both
+     * exclusions are kept and both are real — {@code ::text} is a cast, {@code ?.} is an operator.
+     */
+    public static List<String> namesIn(String dql) {
+        List<String> found = new java.util.ArrayList<>();
+        if (dql == null)
+            return found;
+        boolean inString = false;
+        for (int i = 0; i < dql.length(); i++) {
+            char c = dql.charAt(i);
+            if (c == '\'') {
+                inString = !inString;
+                continue;
+            }
+            if (inString || c != ':' && c != '?')
+                continue;
+            if (c == ':' && (i > 0 && dql.charAt(i - 1) == ':'
+                             || i + 1 < dql.length() && dql.charAt(i + 1) == ':'))
+                continue;   // a cast, not a parameter
+            int end = i + 1;
+            while (end < dql.length() && isNameCharacter(dql.charAt(end)))
+                end++;
+            if (end == i + 1)
+                continue;   // "?." and a bare colon name nothing
+            String name = dql.substring(i + 1, end);
+            if (!found.contains(name))
+                found.add(name);
+            i = end - 1;
+        }
+        return found;
     }
 
     private static boolean isNameCharacter(char c) {
