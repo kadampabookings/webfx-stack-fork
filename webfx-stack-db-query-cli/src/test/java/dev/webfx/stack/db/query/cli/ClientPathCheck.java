@@ -112,6 +112,53 @@ public class ClientPathCheck {
         check("the public overload refuses a provider that is not the remote one",
               ClientPath.refusal("MDS", inProcessBus, local) != null);
 
+        section("The write door, asked the same way");
+        // The provider class the real check names lives in a module this one does not depend on, so it
+        // cannot be built here. The name is therefore injected, which is what makes the ACCEPTING branch
+        // reachable at all -- a guard that refuses everything reads exactly like one that works, until
+        // something is accepted. That the NAME is the right one is asserted where the provider is really
+        // registered: SubmitPathCheck, in kbs-cli-application.
+        dev.webfx.stack.db.submit.spi.SubmitServiceProvider submitProvider =
+            new dev.webfx.stack.db.submit.spi.SubmitServiceProvider() {
+                @Override public dev.webfx.platform.async.Future<dev.webfx.stack.db.submit.SubmitResult>
+                    executeSubmit(dev.webfx.stack.db.submit.SubmitArgument argument) { return null; }
+                @Override public dev.webfx.platform.async.Future<dev.webfx.platform.async.Batch<dev.webfx.stack.db.submit.SubmitResult>>
+                    executeSubmitBatch(dev.webfx.platform.async.Batch<dev.webfx.stack.db.submit.SubmitArgument> batch) { return null; }
+            };
+        String itsOwnName = submitProvider.getClass().getName();
+        check("a clean write path is accepted",
+              ClientPath.submitRefusal("MDS", networkBus, submitProvider, itsOwnName, id -> false, b -> true)
+              == null);
+        check("a LOCAL data source is refused for a write too",
+              ClientPath.submitRefusal("MDS", networkBus, submitProvider, itsOwnName, id -> true, b -> true)
+              != null);
+        check("and the refusal names the write endpoint, not the query one",
+              ClientPath.submitRefusal("MDS", networkBus, submitProvider, itsOwnName, id -> true, b -> true)
+                  .contains("client submit endpoint"));
+        check("a provider that is not the expected one is refused",
+              ClientPath.submitRefusal("MDS", networkBus, submitProvider, "no.such.Provider",
+                                       id -> false, b -> true) != null);
+        check("no submit provider at all is refused",
+              ClientPath.submitRefusal("MDS", networkBus, null, itsOwnName, id -> false, b -> true) != null);
+        check("a bus that is not a network bus is refused",
+              ClientPath.submitRefusal("MDS", inProcessBus, submitProvider, itsOwnName, id -> false,
+                                       b -> false) != null);
+        check("no bus at all is refused",
+              ClientPath.submitRefusal("MDS", null, submitProvider, itsOwnName, id -> false, b -> true)
+              != null);
+        check("the public overload asks the real questions, and refuses a bus that is not a websocket one",
+              ClientPath.submitRefusal("MDS", inProcessBus, submitProvider) != null);
+
+        section("'instanceof by name' is instanceof, which a plain equality is not");
+        // The bug this pins: a plain equals() against the named class refused EVERY write, because what
+        // the service loader registers is a subclass of it. Measured 2026-12-09.
+        check("a class is itself", ClientPath.isOrExtends(String.class, "java.lang.String"));
+        check("and it is its superclass", ClientPath.isOrExtends(Integer.class, "java.lang.Number"));
+        check("and Object, which every chain ends at",
+              ClientPath.isOrExtends(Integer.class, "java.lang.Object"));
+        check("but not an unrelated class", !ClientPath.isOrExtends(String.class, "java.lang.Number"));
+        check("nor a name nothing has", !ClientPath.isOrExtends(String.class, "no.such.Class"));
+
         section("A probe that the server would refuse for the tool's own reasons");
         QueryArgument noLanguage = QueryArgument.builder()
             .setDataSourceId("MDS").setStatement("select count(1) as n from Conversation").build();
@@ -194,7 +241,53 @@ public class ClientPathCheck {
               !built.isHasDqlRuntime());
         check("so what the runner builds passes the argument check",
               ClientPath.refusalFor(built) == null);
+        section("The write runner builds arguments the write door accepts");
+        DqlSubmitRunner writer = new DqlSubmitRunner("MDS", 1000);
+        dev.webfx.stack.db.submit.SubmitArgument write =
+            writer.argumentFor("update Document set confirmed=true where id in (1)", new Object[0]);
+        check("it declares DQL, without which the server reads it as raw SQL",
+              DqlSubmitRunner.DQL.equals(write.getLanguage()));
+        check("and the floor it checks itself against passes what it builds",
+              DqlSubmitRunner.refusalFor(write) == null);
+        check("it never asks for generated keys it has nothing to do with", !write.returnGeneratedKeys());
+        // A write intent is a claim a caller makes about its own write. An instrument that declared one
+        // would be measuring the narrowed path rather than the one an ordinary client takes.
+        check("and it declares no write intent", write.getWriteIntent() == null);
+        check("null parameters become an empty array rather than travelling as null",
+              writer.argumentFor("delete Document where id in (1)", null).getParameters() != null);
+        check("a statement with no language is refused before it is sent",
+              DqlSubmitRunner.refusalFor(dev.webfx.stack.db.submit.SubmitArgument.builder()
+                  .setDataSourceId("MDS").setStatement("delete Document where id in (1)").build()) != null);
+        check("nothing at all is refused", DqlSubmitRunner.refusalFor(null) != null);
+        check("a blank statement is refused",
+              DqlSubmitRunner.refusalFor(writer.argumentFor("  ", new Object[0])) != null);
+        // SubmitArgument carries no parameter names -- QueryArgument does and this one does not -- so a
+        // write written with :name cannot bind anything. Said here rather than at the far end, where it
+        // arrives as a bind-count mismatch.
+        check("a write using named values is refused, by name",
+              DqlSubmitRunner.refusalForStatement("update Document set confirmed=true where event=:ev", true)
+                  != null);
+        check("and the refusal says what to write instead",
+              DqlSubmitRunner.refusalForStatement("update Document set confirmed=true where event=:ev", true)
+                  .contains("$1, $2"));
+        check("a write using positional values is not refused",
+              DqlSubmitRunner.refusalForStatement("update Document set confirmed=true where event=$1", false)
+                  == null);
+        check("a block of nothing but a comment is refused",
+              DqlSubmitRunner.refusalForStatement("// just thinking", false) != null);
+        check("an empty transaction is refused rather than sent",
+              refusesEmptyBatch(writer));
+
 
         System.exit(report("ClientPathCheck"));
+    }
+
+    private static boolean refusesEmptyBatch(DqlSubmitRunner writer) {
+        try {
+            writer.runBatch(java.util.List.of());
+            return false;
+        } catch (IllegalArgumentException refused) {
+            return true;
+        }
     }
 }
