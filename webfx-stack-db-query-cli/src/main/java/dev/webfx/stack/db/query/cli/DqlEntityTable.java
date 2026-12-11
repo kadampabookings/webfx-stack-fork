@@ -7,6 +7,7 @@ import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlCompiled;
 import dev.webfx.stack.orm.entity.Entity;
 import dev.webfx.stack.orm.entity.EntityList;
 import dev.webfx.stack.orm.entity.EntityStore;
+import dev.webfx.stack.orm.domainmodel.DomainField;
 import dev.webfx.stack.orm.entity.query_result_to_entities.QueryResultToEntitiesMapper;
 import dev.webfx.stack.orm.expression.Expression;
 import dev.webfx.stack.orm.expression.terms.Select;
@@ -135,7 +136,7 @@ public final class DqlEntityTable {
             for (int r = 0; r < entities.size(); r++) {
                 Entity entity = entities.get(r);
                 for (int c = 0; c < fields.length; c++) {
-                    Object value = entity == null ? null : entity.evaluate((Expression) fields[c]);
+                    Object value = cellValue(entity, fields[c]);
                     cells[r][c] = value == null ? "" : String.valueOf(value);
                 }
             }
@@ -143,5 +144,38 @@ public final class DqlEntityTable {
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /**
+     * What to draw for one select item: the value the row carried, or the one the entity can work out.
+     *
+     * <p><b>Stored first, computed second, and that order is the point.</b> Evaluating alone was wrong in
+     * exactly the case the server is doing the work: told the client has no DQL runtime, it compiles
+     * {@code price_balance} into {@code t1.price_net-t1.price_deposit as price_balance} and sends the
+     * ANSWER. The mapping puts that answer on the entity — {@code Document(pk: 164477, price_balance: 0)}
+     * — but {@code evaluate} does not read it back, it recomputes from terminals that were never fetched,
+     * and returns null. So a computed field drew blank whenever the server had already computed it, and
+     * drew correctly only by accident, when the statement happened to select its terminals as well.
+     * {@code select siteOrd from DocumentLine} was blank; {@code select siteOrd, site.ord ...} was not.
+     *
+     * <p>Evaluating is still needed and still second: told the client HAS a runtime, the server sends the
+     * terminals instead and nothing is stored under the field, so the value exists only by being worked
+     * out. Both were measured on the real compiler and mapper before this was written — 0 against null in
+     * the compiled mode, 75 either way in the other — and DqlEntityTableCellCheck, over in
+     * the KBS tool that owns the model these were measured against, holds them there.
+     *
+     * <p>A field loaded as a genuine null falls through to evaluate and comes back null, which is the
+     * same answer by a longer road. Anything that is not a plain field — {@code count(1)}, {@code
+     * site.ord} — was never stored under a field id and is evaluated as before.
+     */
+    private static Object cellValue(Entity entity, Expression<?> field) {
+        if (entity == null)
+            return null;
+        if (field instanceof DomainField) {
+            Object stored = entity.getFieldValue(((DomainField) field).getId());
+            if (stored != null)
+                return stored;
+        }
+        return entity.evaluate((Expression) field);
     }
 }
