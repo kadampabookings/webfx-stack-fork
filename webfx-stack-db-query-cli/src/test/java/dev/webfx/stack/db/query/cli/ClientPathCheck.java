@@ -239,6 +239,21 @@ public class ClientPathCheck {
               built.isSendMetadata());
         check("the runner declares it has no DQL runtime, so the server compiles expression fields",
               !built.isHasDqlRuntime());
+        // It is a DEFAULT now rather than a constant, so the default itself is worth asserting: a tool
+        // that silently started claiming a runtime it lacks would be sent terminals it cannot assemble.
+        check("and that is what the plain constructor still chooses",
+              !DqlRunner.DEFAULT_HAS_DQL_RUNTIME && !runner.hasDqlRuntime());
+        DqlRunner claiming = new DqlRunner("MDS", 1000, true);
+        check("a runner asked to claim one says so to the server",
+              claiming.argumentFor("select id from Document", new Object[0], null).isHasDqlRuntime());
+        // The window reads this back to build its table with. If it reported anything but what was
+        // asked for, the table would compile the statement one way and the rows would have arrived the
+        // other -- the 2026-12-11 mapping failure, re-armed by the flag becoming a choice.
+        check("and reports the same thing to whoever builds a table from its rows",
+              claiming.hasDqlRuntime());
+        check("a claimed runtime still passes the argument floor",
+              ClientPath.refusalFor(claiming.argumentFor("select id from Document",
+                  new Object[0], null)) == null);
         check("so what the runner builds passes the argument check",
               ClientPath.refusalFor(built) == null);
         section("The write runner builds arguments the write door accepts");

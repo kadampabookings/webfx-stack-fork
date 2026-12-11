@@ -33,6 +33,28 @@ public final class WindowLayoutCheck {
         layout.save(true, 0.45, WindowLayout.DEFAULT_EDITOR_HEIGHT, WindowLayout.DEFAULT_CLASSES_HEIGHT);
         check("opening again is remembered too", layout.browserShowing());
 
+        section("Which reading a new answer opens with");
+        // Remembered for the same reason the statement toggle is: somebody comparing what the server
+        // sent against what a client draws is asking that of a session's worth of statements, not one.
+        check("a window nobody has set opens drawn, not raw", !layout.rawReading());
+        layout.saveRawReading(true);
+        check("and what was chosen comes back", layout.rawReading());
+        check("read again from the file rather than from memory",
+            new WindowLayout(conf).rawReading());
+        layout.saveRawReading(false);
+        check("including choosing it back", !layout.rawReading());
+
+        section("Whether statements claim a DQL runtime");
+        check("a window nobody has set claims none, which is the truth about this tool",
+            !layout.dqlRuntime() && !WindowLayout.DEFAULT_DQL_RUNTIME);
+        layout.saveDqlRuntime(true);
+        check("a claim made is remembered", layout.dqlRuntime());
+        check("including by a window opened fresh", new WindowLayout(conf).dqlRuntime());
+        layout.saveDqlRuntime(false);
+        check("and giving it up is remembered too", !layout.dqlRuntime());
+        check("the two readings are kept apart: choosing one did not move the other",
+            !layout.rawReading());
+
         section("The width is kept even while it is hidden");
         // Remembering only "it was closed" would reopen at the default third: somebody who had narrowed
         // it to a sliver would get back a third of their screen, which is worse than not remembering.

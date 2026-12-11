@@ -38,6 +38,8 @@ public final class WindowLayout {
     private static final String DARK_MODE = "darkMode";
     private static final String PANEL = "panel";
     private static final String SHOW_STATEMENT = "showStatement";
+    private static final String RAW_READING = "rawReading";
+    private static final String DQL_RUNTIME = "dqlRuntime";
     private static final String RERUN_NEW_TAB = "rerunOpensNewTab";
     private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
@@ -70,6 +72,27 @@ public final class WindowLayout {
      * "what did I ask to get this?" — has no other reliable answer once the editor has moved on.
      */
     public static final boolean DEFAULT_SHOW_STATEMENT = true;
+
+    /**
+     * Whether a new answer opens as the raw reading rather than the table a client draws. Off: the
+     * drawn reading is what a client of this server would show, and that is the ordinary question. The
+     * raw one answers "what did the server actually send", which is a question you go looking for —
+     * and, once you are looking, you are usually asking it of more than one statement, which is why it
+     * is remembered at all.
+     */
+    public static final boolean DEFAULT_RAW_READING = false;
+
+    /**
+     * Whether a statement claims a DQL runtime. Off, because this tool has none — see
+     * {@link DqlRunner#DEFAULT_HAS_DQL_RUNTIME}, which is the truth this default states.
+     *
+     * <p>Remembered even though it changes what the SERVER does, which is more than the other
+     * preferences here claim. The case for remembering it is the case for having it: asking the same
+     * statement both ways is a session's work, not a click. The case against is that a mode nobody
+     * remembers choosing would quietly change every later answer — met not by forgetting it but by
+     * saying so on each result it produces.
+     */
+    public static final boolean DEFAULT_DQL_RUNTIME = false;
 
     /**
      * Whether a repeat lands beside the result it repeats rather than on top of it. Off, because the
@@ -207,6 +230,18 @@ public final class WindowLayout {
         return value == null ? DEFAULT_SHOW_STATEMENT : Boolean.parseBoolean(value);
     }
 
+    /** Whether a new answer opens as the raw reading. */
+    public boolean rawReading() {
+        String value = read().getProperty(RAW_READING);
+        return value == null ? DEFAULT_RAW_READING : Boolean.parseBoolean(value);
+    }
+
+    /** Whether a statement claims a DQL runtime. */
+    public boolean dqlRuntime() {
+        String value = read().getProperty(DQL_RUNTIME);
+        return value == null ? DEFAULT_DQL_RUNTIME : Boolean.parseBoolean(value);
+    }
+
     /** Whether a repeat opens a tab of its own. */
     public boolean rerunOpensNewTab() {
         String value = read().getProperty(RERUN_NEW_TAB);
@@ -241,6 +276,16 @@ public final class WindowLayout {
     /** Writes whether results show their statement. */
     public void saveShowStatement(boolean showing) {
         put(SHOW_STATEMENT, String.valueOf(showing));
+    }
+
+    /** Writes which reading a new answer opens with. */
+    public void saveRawReading(boolean raw) {
+        put(RAW_READING, String.valueOf(raw));
+    }
+
+    /** Writes whether statements claim a DQL runtime. */
+    public void saveDqlRuntime(boolean runtime) {
+        put(DQL_RUNTIME, String.valueOf(runtime));
     }
 
     public void saveRerunOpensNewTab(boolean newTab) {

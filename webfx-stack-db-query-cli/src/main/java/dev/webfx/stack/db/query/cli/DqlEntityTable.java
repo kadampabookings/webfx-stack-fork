@@ -69,10 +69,30 @@ public final class DqlEntityTable {
      * exists to remove — which it duly did, with the same error, before this was renamed.
      */
     public static Table from(Object dataSourceId, String statement, DqlResult result) {
-        return result == null ? null : of(dataSourceId, statement, result.queryResult());
+        return from(dataSourceId, statement, result, DqlRunner.DEFAULT_HAS_DQL_RUNTIME);
+    }
+
+    /** The same, for a result fetched in a non-default DQL-runtime mode — see {@link #of}. */
+    public static Table from(Object dataSourceId, String statement, DqlResult result,
+                             boolean hasDqlRuntime) {
+        return result == null ? null
+            : of(dataSourceId, statement, result.queryResult(), hasDqlRuntime);
     }
 
     public static Table of(Object dataSourceId, String statement, QueryResult queryResult) {
+        return of(dataSourceId, statement, queryResult, DqlRunner.DEFAULT_HAS_DQL_RUNTIME);
+    }
+
+    /**
+     * The same, for rows fetched by a runner that told the server something other than the default.
+     *
+     * <p>{@code hasDqlRuntime} must be the value THAT RUN used — {@link DqlRunner#hasDqlRuntime()}, not
+     * a flag that looks like it. It decides how this statement is compiled here, and the compilation
+     * decides which column each field is read from; disagree with the server and the mapping lands on
+     * the wrong columns without anything saying so.
+     */
+    public static Table of(Object dataSourceId, String statement, QueryResult queryResult,
+                           boolean hasDqlRuntime) {
         try {
             if (statement == null || queryResult == null)
                 return null;
@@ -92,7 +112,7 @@ public final class DqlEntityTable {
             // of. For `select id, siteOrd, site.id, site.ord from DocumentLine` that is 4 columns against
             // 5: the computed siteOrd was read as groupSite's foreign key, t1.site_id as groupSite.ord,
             // and a fifth column was asked for that did not exist, so the table drew blanks.
-            SqlCompiled compiled = dataSourceModel.compileSelect(select, !DqlRunner.HAS_DQL_RUNTIME);
+            SqlCompiled compiled = dataSourceModel.compileSelect(select, !hasDqlRuntime);
             if (compiled == null || compiled.getQueryMapping() == null)
                 return null;
             EntityStore store = EntityStore.create(dataSourceModel);

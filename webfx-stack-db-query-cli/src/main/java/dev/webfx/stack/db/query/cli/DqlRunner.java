@@ -34,25 +34,51 @@ public final class DqlRunner {
     public static final String DQL = "DQL";
 
     /**
-     * Whether this tool evaluates DQL expressions itself. It does not, and says so to the server, which
-     * then compiles an expression field into the SQL instead of sending back the terminals it is made of.
+     * What this tool says about itself when nobody chooses: that it has no DQL runtime, so the server
+     * compiles an expression field into the SQL instead of sending back the terminals it is made of.
      *
-     * <p>It is a CONSTANT, and public, because a second place has to agree with it: {@link DqlEntityTable}
-     * rebuilds entities from a compilation of the same statement, and a compilation that disagrees about
-     * this flag produces a different number of columns in a different order. The mapping is then applied
-     * to the wrong columns and the table draws wrong values -- silently, since nothing about the rows
-     * says which compilation they came from. That is not hypothetical: it drew blanks for every expression
-     * field reaching through a foreign key until 2026-12-11, and was invisible only because such fields
-     * compiled to SQL Postgres refused outright, so the query died before the mapping was reached.
+     * <p>FALSE is the honest default. Reading a result's values is not evaluating DQL, and a tool that
+     * claimed a runtime it lacks would be sent terminals it cannot assemble.
+     *
+     * <p><b>Whoever changes it owns an agreement.</b> {@link DqlEntityTable} rebuilds entities from a
+     * compilation of the same statement, and a compilation that disagrees about this flag produces a
+     * different number of columns in a different order. The mapping is then applied to the wrong columns
+     * and the table draws wrong values — silently, because nothing about the rows says which compilation
+     * they came from. That is not hypothetical: it drew blanks for every expression field reaching
+     * through a foreign key until 2026-12-11, and was invisible only because such fields compiled to SQL
+     * Postgres refused outright, so the query died before the mapping was reached.
+     *
+     * <p>While this was a constant the agreement was free. It is a per-run choice now, so it is not:
+     * a runner built with one value and a table built with the other is the same bug, re-armed. Pass
+     * {@link #hasDqlRuntime()} to {@link DqlEntityTable#of(Object, String, QueryResult, boolean)} rather
+     * than passing a flag of your own that happens to look the same.
      */
-    public static final boolean HAS_DQL_RUNTIME = false;
+    public static final boolean DEFAULT_HAS_DQL_RUNTIME = false;
 
     private final Object dataSourceId;
     private final long timeoutMillis;
+    private final boolean hasDqlRuntime;
 
     public DqlRunner(Object dataSourceId, long timeoutMillis) {
+        this(dataSourceId, timeoutMillis, DEFAULT_HAS_DQL_RUNTIME);
+    }
+
+    /**
+     * A runner that tells the server something other than the default about its DQL runtime.
+     *
+     * <p>For asking the same statement both ways and comparing what comes back, which is the only
+     * reason to want this. Read {@link #DEFAULT_HAS_DQL_RUNTIME} before using it: the value chosen here
+     * has to reach the table as well.
+     */
+    public DqlRunner(Object dataSourceId, long timeoutMillis, boolean hasDqlRuntime) {
         this.dataSourceId = dataSourceId;
         this.timeoutMillis = timeoutMillis;
+        this.hasDqlRuntime = hasDqlRuntime;
+    }
+
+    /** What this runner told the server, and therefore what a table built from its rows must assume. */
+    public boolean hasDqlRuntime() {
+        return hasDqlRuntime;
     }
 
     /**
@@ -83,7 +109,7 @@ public final class DqlRunner {
             .setLanguage(DQL)
             .setStatement(statement)
             .setParameters(parameters)
-            .setHasDqlRuntime(HAS_DQL_RUNTIME)
+            .setHasDqlRuntime(hasDqlRuntime)
             // The builder defaults this to FALSE, which tells the server the client has the column names
             // cached - and this tool has no cache, so it would print 'col0' for every column it was asked to
             // show. A probe prints column names or it prints nothing useful.
