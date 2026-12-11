@@ -57,7 +57,12 @@ public final class DqlColouring {
     public enum Kind { KEYWORD, CLASS, FIELD, PARAMETER, COMMENT }
 
     /** A half-open range of the line, {@code [start, end)}, and what it is. */
-    public record Span(int start, int end, Kind kind) {
+    public record Span(int start, int end, Kind kind, String owner) {
+
+        /** A span that resolved against no class: every kind but a scoped FIELD. */
+        public Span(int start, int end, Kind kind) {
+            this(start, end, kind, null);
+        }
     }
 
     /**
@@ -329,7 +334,10 @@ public final class DqlColouring {
         String owner = rootClass;
         for (Token step : path) {
             if (owner != null && words.schema().hasField(owner, step.text())) {
-                spans.add(new Span(step.start(), step.end(), Kind.FIELD));
+                // THE OWNER TRAVELS WITH THE SPAN, which is the whole reason this knows it: the caller
+                // can then ask about THIS field of THIS class -- a column denied on an otherwise
+                // readable class, say -- which `name` alone could never identify.
+                spans.add(new Span(step.start(), step.end(), Kind.FIELD, owner));
                 owner = words.schema().targetOf(owner, step.text());
             } else {
                 owner = null;

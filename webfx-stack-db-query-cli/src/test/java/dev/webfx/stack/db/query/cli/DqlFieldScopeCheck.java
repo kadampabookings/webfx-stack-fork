@@ -102,6 +102,16 @@ public final class DqlFieldScopeCheck {
         check("and with no schema there is no root to find, whatever the statement says",
               DqlColouring.rootClassOf("select name from Book", FLAT) == null);
 
+        section("a resolved field carries the class it resolved against:");
+        check("`site` on DocumentLine knows it is DocumentLine's",
+              "DocumentLine".equals(ownerOf("select site.name from DocumentLine", 7)));
+        check("and `name` after the hop knows it is Site's, which is the point of carrying it",
+              "Site".equals(ownerOf("select site.name from DocumentLine", 12)));
+        check("a field nobody could resolve carries nothing",
+              ownerOf("select b.name from Book b", 9) == null);
+        check("and neither does a class name",
+              ownerOf("select name from Book", 17) == null);
+
         section("giving up means the old colours, not none:");
         check("the alias statement still colours its class and keywords",
               mask("select b.name from Book b", WORDS, DqlColouring.rootClassOf("select b.name from Book b", WORDS))
@@ -122,6 +132,15 @@ public final class DqlFieldScopeCheck {
     private static void gives_up(String what, String statement) {
         String root = DqlColouring.rootClassOf(statement, WORDS);
         check(what + " → " + (root == null ? "no root" : "root " + root), root == null);
+    }
+
+    /** The class the span covering that column resolved against, or null if it has none. */
+    private static String ownerOf(String statement, int column) {
+        for (Span span : DqlColouring.spans(statement, WORDS, false,
+                                            DqlColouring.rootClassOf(statement, WORDS)))
+            if (span.start() <= column && column < span.end())
+                return span.owner();
+        return null;
     }
 
     private static String mask(String line, Vocabulary vocabulary, String rootClass) {
