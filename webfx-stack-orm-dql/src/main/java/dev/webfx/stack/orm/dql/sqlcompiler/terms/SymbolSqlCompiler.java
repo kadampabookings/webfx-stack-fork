@@ -30,10 +30,32 @@ public final class SymbolSqlCompiler extends AbstractTermSqlCompiler<Symbol<?>> 
             // event.onExpressionLoaded("kbs3,bookingFormUrl") it doesn't need to load bookingFormUrl again
             // We want (3) when the client has no DQL runtime (e.g. React) and can't evaluate expressions locally
             if (o.generateQueryMapping) { // We are in select with query mapping
-                if (o.compileExpressions && isComputedExpression(expression) && isSelfContainedExpression(e, expression, o)) {
+                if (o.compileExpressions && e.isExpressionSqlCompilable() && isComputedExpression(expression)
+                    && isSelfContainedExpression(e, expression, o)) {
                     // (3) => compile expression to SQL and map result column to the field name
                     // (same pattern as UnaryExpressionSqlCompiler for As expressions)
-                    compileChildExpressionToSql(expression, o.changeGenerateQueryMapping(false));
+                    //
+                    // isExpressionSqlCompilable: a FieldsGroup says no -- its purpose is to load the
+                    // individual persistent fields, and compiling it to one scalar drops the foreign
+                    // display fields its joins were there for. FieldsGroup has overridden this since it
+                    // was written and nothing asked it, so <booking> reached this branch.
+                    //
+                    // scalarContext: the expression becomes ONE select item, so a dot inside it must not
+                    // also emit its foreign key as a column -- that lands in the middle of the expression
+                    // text, as `t1.group_site_idj2.ord` rather than `j2.ord`. DotSqlCompiler already reads
+                    // this flag and says so; the As path above sets it, and this one did not.
+                    //
+                    // readForeignFields: CallSqlCompiler falls back to the argument's persistent terms for
+                    // an evaluable function when `clause == SELECT && readForeignFields`, so the client can
+                    // work out `image(...)` itself. Inside an expression compiled to a single scalar that
+                    // fallback emits SEVERAL columns where one is needed -- `t1.person_ordained,
+                    // t1.person_male as genderIcon` -- and drops the function. Clearing it lets the inline
+                    // macros (image, isSet, oneOrZero) expand through their own DQL bodies instead.
+                    //
+                    // Both only ever apply when compileExpressions is set, i.e. the client declared no DQL
+                    // runtime (React, the read-scope CLI). A client that has one never reaches this branch.
+                    compileChildExpressionToSql(expression, o.changeGenerateQueryMapping(false)
+                        .changeScalarContext(true).changeReadForeignFields(false));
                     // Use table-qualified alias if the simple name collides (e.g., both fullName
                     // and accountPerson.fullName in the same select)
                     String aliasName = e.getName();
