@@ -55,6 +55,15 @@ public final class WindowLayoutCheck {
         check("the two readings are kept apart: choosing one did not move the other",
             !layout.rawReading());
 
+        section("Whether the class list is narrowed to the caller's reach");
+        check("a window nobody has set shows every class",
+            !layout.onlyReadable() && !WindowLayout.DEFAULT_ONLY_READABLE);
+        layout.saveOnlyReadable(true);
+        check("narrowing it is remembered", layout.onlyReadable());
+        check("including by a window opened fresh", new WindowLayout(conf).onlyReadable());
+        layout.saveOnlyReadable(false);
+        check("and widening it again is too", !layout.onlyReadable());
+
         section("The width is kept even while it is hidden");
         // Remembering only "it was closed" would reopen at the default third: somebody who had narrowed
         // it to a sliver would get back a third of their screen, which is worse than not remembering.

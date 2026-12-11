@@ -40,6 +40,7 @@ public final class WindowLayout {
     private static final String SHOW_STATEMENT = "showStatement";
     private static final String RAW_READING = "rawReading";
     private static final String DQL_RUNTIME = "dqlRuntime";
+    private static final String ONLY_READABLE = "onlyReadable";
     private static final String RERUN_NEW_TAB = "rerunOpensNewTab";
     private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
@@ -93,6 +94,16 @@ public final class WindowLayout {
      * saying so on each result it produces.
      */
     public static final boolean DEFAULT_DQL_RUNTIME = false;
+
+    /**
+     * Whether the class list is narrowed to what the chosen caller is declared to read. Off, because the
+     * list's own job is to show all 109 and say which is which: a window that opened already filtered
+     * would be hiding most of its subject from somebody who did not ask it to.
+     *
+     * <p>Remembered all the same, because somebody who DID ask is working through one caller's reach and
+     * will ask again for the next statement.
+     */
+    public static final boolean DEFAULT_ONLY_READABLE = false;
 
     /**
      * Whether a repeat lands beside the result it repeats rather than on top of it. Off, because the
@@ -242,6 +253,12 @@ public final class WindowLayout {
         return value == null ? DEFAULT_DQL_RUNTIME : Boolean.parseBoolean(value);
     }
 
+    /** Whether the class list shows only what the caller is declared to read. */
+    public boolean onlyReadable() {
+        String value = read().getProperty(ONLY_READABLE);
+        return value == null ? DEFAULT_ONLY_READABLE : Boolean.parseBoolean(value);
+    }
+
     /** Whether a repeat opens a tab of its own. */
     public boolean rerunOpensNewTab() {
         String value = read().getProperty(RERUN_NEW_TAB);
@@ -286,6 +303,11 @@ public final class WindowLayout {
     /** Writes whether statements claim a DQL runtime. */
     public void saveDqlRuntime(boolean runtime) {
         put(DQL_RUNTIME, String.valueOf(runtime));
+    }
+
+    /** Writes whether the class list is narrowed to the caller's declared reach. */
+    public void saveOnlyReadable(boolean only) {
+        put(ONLY_READABLE, String.valueOf(only));
     }
 
     public void saveRerunOpensNewTab(boolean newTab) {
