@@ -85,7 +85,14 @@ public final class DqlEntityTable {
             Expression<?>[] fields = select.getFields().getExpressions();
             if (fields == null || fields.length == 0)
                 return null;
-            SqlCompiled compiled = dataSourceModel.compileSelect(select);
+            // COMPILED THE WAY THE SERVER COMPILED IT, or the mapping below is applied to columns that
+            // were never sent. The rows arrive from a server told hasDqlRuntime=false, which compiles an
+            // expression field INTO the SQL as one value; the one-argument compileSelect compiles with
+            // compileExpressions=false, which asks instead for the persistent terms the expression is made
+            // of. For `select id, siteOrd, site.id, site.ord from DocumentLine` that is 4 columns against
+            // 5: the computed siteOrd was read as groupSite's foreign key, t1.site_id as groupSite.ord,
+            // and a fifth column was asked for that did not exist, so the table drew blanks.
+            SqlCompiled compiled = dataSourceModel.compileSelect(select, !DqlRunner.HAS_DQL_RUNTIME);
             if (compiled == null || compiled.getQueryMapping() == null)
                 return null;
             EntityStore store = EntityStore.create(dataSourceModel);

@@ -33,6 +33,20 @@ public final class DqlRunner {
     /** The language every client statement must declare; a null language is refused by the server as raw SQL. */
     public static final String DQL = "DQL";
 
+    /**
+     * Whether this tool evaluates DQL expressions itself. It does not, and says so to the server, which
+     * then compiles an expression field into the SQL instead of sending back the terminals it is made of.
+     *
+     * <p>It is a CONSTANT, and public, because a second place has to agree with it: {@link DqlEntityTable}
+     * rebuilds entities from a compilation of the same statement, and a compilation that disagrees about
+     * this flag produces a different number of columns in a different order. The mapping is then applied
+     * to the wrong columns and the table draws wrong values -- silently, since nothing about the rows
+     * says which compilation they came from. That is not hypothetical: it drew blanks for every expression
+     * field reaching through a foreign key until 2026-12-11, and was invisible only because such fields
+     * compiled to SQL Postgres refused outright, so the query died before the mapping was reached.
+     */
+    public static final boolean HAS_DQL_RUNTIME = false;
+
     private final Object dataSourceId;
     private final long timeoutMillis;
 
@@ -69,7 +83,7 @@ public final class DqlRunner {
             .setLanguage(DQL)
             .setStatement(statement)
             .setParameters(parameters)
-            .setHasDqlRuntime(false)
+            .setHasDqlRuntime(HAS_DQL_RUNTIME)
             // The builder defaults this to FALSE, which tells the server the client has the column names
             // cached - and this tool has no cache, so it would print 'col0' for every column it was asked to
             // show. A probe prints column names or it prints nothing useful.
