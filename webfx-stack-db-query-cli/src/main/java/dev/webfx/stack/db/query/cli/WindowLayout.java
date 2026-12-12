@@ -39,6 +39,7 @@ public final class WindowLayout {
     private static final String PANEL = "panel";
     private static final String SHOW_STATEMENT = "showStatement";
     private static final String RAW_READING = "rawReading";
+    private static final String EXPLORER_TREE = "explorerTree";
     private static final String DQL_RUNTIME = "dqlRuntime";
     private static final String ONLY_READABLE = "onlyReadable";
     private static final String HISTORY_SHOWS_WRITES = "statementHistoryShowsWrites";
@@ -84,6 +85,15 @@ public final class WindowLayout {
      * is remembered at all.
      */
     public static final boolean DEFAULT_RAW_READING = false;
+
+    /**
+     * A new answer opens as a grid.
+     *
+     * <p>The grid is the shape an answer arrives in, and the one that survives having no entities
+     * behind it. The tree is a question asked ABOUT an answer, so it is opened rather than defaulted
+     * to -- but once opened it stays, because somebody exploring a graph is not doing it once.
+     */
+    public static final boolean DEFAULT_EXPLORER_TREE = false;
 
     /**
      * Whether a statement claims a DQL runtime. Off, because this tool has none — see
@@ -277,6 +287,12 @@ public final class WindowLayout {
         return value == null ? DEFAULT_RAW_READING : Boolean.parseBoolean(value);
     }
 
+    /** Whether a new answer opens as the tree, where it has entities to put in one. */
+    public boolean explorerTree() {
+        String value = read().getProperty(EXPLORER_TREE);
+        return value == null ? DEFAULT_EXPLORER_TREE : Boolean.parseBoolean(value);
+    }
+
     /** Whether a statement claims a DQL runtime. */
     public boolean dqlRuntime() {
         String value = read().getProperty(DQL_RUNTIME);
@@ -334,6 +350,11 @@ public final class WindowLayout {
     /** Writes which reading a new answer opens with. */
     public void saveRawReading(boolean raw) {
         put(RAW_READING, String.valueOf(raw));
+    }
+
+    /** Writes whether a new answer opens as the tree. */
+    public void saveExplorerTree(boolean tree) {
+        put(EXPLORER_TREE, String.valueOf(tree));
     }
 
     /** Writes whether statements claim a DQL runtime. */

@@ -47,7 +47,18 @@ public final class DqlEntityTable {
     }
 
     /** Headings and cells, or null when this statement is not one to read as entities. */
-    public record Table(String[] headers, String[][] cells) {
+    public record Table(String[] headers, String[][] cells, EntityList<Entity> entities) {
+
+        /**
+         * The formatted table alone, for a caller with no use for the objects behind it.
+         *
+         * <p>The entities were always built -- the cells are drawn FROM them -- and until an explorer
+         * wanted to walk them they were dropped on the way out, which made the mapping's work look like
+         * string formatting. Carrying the list costs nothing: it is the same objects, already in a store.
+         */
+        public Table(String[] headers, String[][] cells) {
+            this(headers, cells, null);
+        }
     }
 
     /**
@@ -140,7 +151,7 @@ public final class DqlEntityTable {
                     cells[r][c] = value == null ? "" : String.valueOf(value);
                 }
             }
-            return new Table(headers, cells);
+            return new Table(headers, cells, entities);
         } catch (RuntimeException e) {
             return null;
         }
