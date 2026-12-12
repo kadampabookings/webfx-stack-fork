@@ -45,6 +45,7 @@ public final class WindowLayout {
     private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
     private static final String TIMEOUT_SECONDS = "statementTimeoutSeconds";
+    private static final String HISTORY_LIMIT = "statementHistoryLimit";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
@@ -136,6 +137,14 @@ public final class WindowLayout {
      */
     public static final int DEFAULT_TIMEOUT_SECONDS = 30, MIN_TIMEOUT_SECONDS = 5, MAX_TIMEOUT_SECONDS = 300;
 
+    /**
+     * How many executed statements the history keeps.
+     *
+     * <p>The floor is not zero: a limit of zero would be a Clear that happens by itself and cannot be
+     * undone, which is a different feature wearing this one's name.
+     */
+    public static final int DEFAULT_HISTORY_LIMIT = 100, MIN_HISTORY_LIMIT = 10, MAX_HISTORY_LIMIT = 1000;
+
     private final Path file;
 
     public WindowLayout(Path confDirectory) {
@@ -207,6 +216,11 @@ public final class WindowLayout {
         return whole(TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS);
     }
 
+    /** How many executed statements the history keeps. */
+    public int statementHistoryLimit() {
+        return whole(HISTORY_LIMIT, DEFAULT_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+    }
+
     /** Writes the editor's point size. Its own moment, like the theme's. */
     public void saveEditorFontSize(int points) {
         put(EDITOR_FONT_SIZE, String.valueOf(
@@ -217,6 +231,12 @@ public final class WindowLayout {
     public void saveStatementTimeoutSeconds(int seconds) {
         put(TIMEOUT_SECONDS, String.valueOf(
             Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, seconds))));
+    }
+
+    /** Writes how many executed statements the history keeps. */
+    public void saveStatementHistoryLimit(int entries) {
+        put(HISTORY_LIMIT, String.valueOf(
+            Math.min(MAX_HISTORY_LIMIT, Math.max(MIN_HISTORY_LIMIT, entries))));
     }
 
     /** One stored whole number, clamped — the same contract {@link #fraction} has for the bars. */
