@@ -41,6 +41,7 @@ public final class WindowLayout {
     private static final String RAW_READING = "rawReading";
     private static final String DQL_RUNTIME = "dqlRuntime";
     private static final String ONLY_READABLE = "onlyReadable";
+    private static final String HISTORY_SHOWS_WRITES = "statementHistoryShowsWrites";
     private static final String RERUN_NEW_TAB = "rerunOpensNewTab";
     private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
@@ -105,6 +106,15 @@ public final class WindowLayout {
      * will ask again for the next statement.
      */
     public static final boolean DEFAULT_ONLY_READABLE = false;
+
+    /**
+     * Whether the History panel is showing writes rather than reads. READS, because the two lists are
+     * not equally dangerous: every row carries a button that repeats it with the values it was run
+     * with, and for an update or a delete that is a second execution one click away. Two exclusive
+     * modes rather than a "show everything" tick, so that whatever is on screen is all of one kind and
+     * a mis-click can be the wrong row but never the wrong KIND of row.
+     */
+    public static final boolean DEFAULT_HISTORY_SHOWS_WRITES = false;
 
     /**
      * Whether a repeat lands beside the result it repeats rather than on top of it. Off, because the
@@ -279,6 +289,12 @@ public final class WindowLayout {
         return value == null ? DEFAULT_ONLY_READABLE : Boolean.parseBoolean(value);
     }
 
+    /** Whether the History panel is showing writes rather than reads. */
+    public boolean statementHistoryShowsWrites() {
+        String value = read().getProperty(HISTORY_SHOWS_WRITES);
+        return value == null ? DEFAULT_HISTORY_SHOWS_WRITES : Boolean.parseBoolean(value);
+    }
+
     /** Whether a repeat opens a tab of its own. */
     public boolean rerunOpensNewTab() {
         String value = read().getProperty(RERUN_NEW_TAB);
@@ -328,6 +344,10 @@ public final class WindowLayout {
     /** Writes whether the class list is narrowed to the caller's declared reach. */
     public void saveOnlyReadable(boolean only) {
         put(ONLY_READABLE, String.valueOf(only));
+    }
+
+    public void saveStatementHistoryShowsWrites(boolean writes) {
+        put(HISTORY_SHOWS_WRITES, String.valueOf(writes));
     }
 
     public void saveRerunOpensNewTab(boolean newTab) {
