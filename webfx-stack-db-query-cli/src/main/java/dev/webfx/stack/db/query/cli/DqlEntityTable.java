@@ -78,7 +78,7 @@ public final class DqlEntityTable {
     public record Value(String text, Kind kind, Value[] parts, String path) {
 
         /** What a cell held. */
-        public enum Kind { IDENTITY, NUMBER, GROUP, OTHER }
+        public enum Kind { IDENTITY, NUMBER, BOOLEAN, GROUP, OTHER }
 
         /** Between a group's members. The separator the explorer already puts between a field and
          *  what it reaches, so the grid and the graph punctuate alike. */
@@ -92,6 +92,23 @@ public final class DqlEntityTable {
         /** Whether this value was a number, and so is read from its last digit. */
         public boolean isNumber() {
             return kind == Kind.NUMBER;
+        }
+
+        /**
+         * Whether this value was a yes or a no.
+         *
+         * <p>A caller that can only print keeps using {@link #text}, which is still "true" or
+         * "false" -- the printed grid and the delimited export say what they always said. This is
+         * for a caller that can draw: a column of the words true and false is read word by word,
+         * where a column of boxes is read at a glance, and the thing being asked of it is usually
+         * "which of these are set?" rather than "what does this one say?".
+         *
+         * <p>A null in a boolean column is NOT false and does not arrive here: it has no value to
+         * take a kind from, so it stays OTHER and empty. Drawing it as an unticked box would state
+         * something the row never said.
+         */
+        public boolean isBoolean() {
+            return kind == Kind.BOOLEAN;
         }
 
         /**
@@ -126,6 +143,8 @@ public final class DqlEntityTable {
                 return new Value(name(id), Kind.IDENTITY, null, path);
             if (value instanceof Number)
                 return new Value(String.valueOf(value), Kind.NUMBER, null, path);
+            if (value instanceof Boolean)
+                return new Value(String.valueOf(value), Kind.BOOLEAN, null, path);
             if (value instanceof Object[] array) {
                 Expression<?>[] members = membersOf(field);
                 String inside = groupPrefix(field, prefix);
