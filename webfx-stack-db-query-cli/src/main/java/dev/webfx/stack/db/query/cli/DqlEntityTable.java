@@ -48,15 +48,91 @@ public final class DqlEntityTable {
     }
 
     /**
+     * One cell's value, as it was before it became a string.
+     *
+     * <p><b>The kind is recorded here, where the value is still an object and the answer is a type
+     * test.</b> None of it can be recovered from the text afterwards. {@code Organization 242} is a
+     * perfectly ordinary thing for a text column to contain, so a reader that went looking for the
+     * shape of an identity would be identifying a thing by what it resembles. A number is worse:
+     * a postcode, a part number and a phone number all parse, and a column that calls them
+     * quantities is a column that lies about them.
+     *
+     * <p>THIS REPLACED TWO PARALLEL MASKS, one per fact, which was the shape to stop at two. The
+     * group arrived as a third fact and brought parts with it, which no flat mask can express --
+     * and because the text is derived from the same place as the kind, the two can no longer
+     * disagree about one cell.
+     *
+     * @param text  what to print where one string is all there is -- a printed grid, a delimited
+     *              export, a tooltip
+     * @param kind  what the value WAS
+     * @param parts a group's members, each with its own kind, recursively; null for everything else
+     */
+    public record Value(String text, Kind kind, Value[] parts) {
+
+        /** What a cell held. */
+        public enum Kind { IDENTITY, NUMBER, GROUP, OTHER }
+
+        /** Between a group's members. The separator the explorer already puts between a field and
+         *  what it reaches, so the grid and the graph punctuate alike. */
+        public static final String JOIN = " · ";
+
+        /** Whether this value is an identity -- {@code Organization 242} -- and not a value of its own. */
+        public boolean isReference() {
+            return kind == Kind.IDENTITY;
+        }
+
+        /** Whether this value was a number, and so is read from its last digit. */
+        public boolean isNumber() {
+            return kind == Kind.NUMBER;
+        }
+
+        /**
+         * What a cell held, kind and all.
+         *
+         * <p>A GROUP IS NOT A STRING, and until this read it the grid printed what Java prints for an
+         * array it was never asked about -- {@code [Ljava.lang.Object;@38c58e45}, an address, in the
+         * window AND in the CLI's printed table AND in the delimited export, because all three draw
+         * the same cells.
+         *
+         * <p>An empty member is left out of the text rather than punctuated into it: a country with no
+         * continent recorded reads {@code United Kingdom}, not {@code United Kingdom · }. The parts
+         * keep the member, so anything that wants to know a member was absent still can.
+         */
+        static Value of(Object value) {
+            if (value == null)
+                return new Value("", Kind.OTHER, null);
+            if (value instanceof EntityId id)
+                return new Value(name(id), Kind.IDENTITY, null);
+            if (value instanceof Number)
+                return new Value(String.valueOf(value), Kind.NUMBER, null);
+            if (value instanceof Object[] array) {
+                Value[] parts = new Value[array.length];
+                StringBuilder joined = new StringBuilder();
+                for (int i = 0; i < array.length; i++) {
+                    parts[i] = of(array[i]);
+                    if (parts[i].text().isEmpty())
+                        continue;
+                    if (joined.length() > 0)
+                        joined.append(JOIN);
+                    joined.append(parts[i].text());
+                }
+                return new Value(joined.toString(), Kind.GROUP, parts);
+            }
+            return new Value(String.valueOf(value), Kind.OTHER, null);
+        }
+
+        /** A value that is only text — what a caller with nothing but strings can say about a cell. */
+        static Value text(String text) {
+            return new Value(text == null ? "" : text, Kind.OTHER, null);
+        }
+    }
+
+    /**
      * Headings and cells, or null when this statement is not one to read as entities.
      *
-     * @param references which cells hold an identity rather than a value of the entity's own -- see
-     *                   {@link #isReference}; null where nothing recorded it
-     * @param numbers    which cells held a number -- see {@link #isNumber}; null where nothing
-     *                   recorded it
+     * @param values one per cell, each knowing what it was -- see {@link Value}
      */
-    public record Table(String[] headers, String[][] cells, boolean[][] references,
-                        boolean[][] numbers, EntityList<Entity> entities) {
+    public record Table(String[] headers, Value[][] values, EntityList<Entity> entities) {
 
         /**
          * The formatted table alone, for a caller with no use for the objects behind it.
@@ -66,37 +142,73 @@ public final class DqlEntityTable {
          * string formatting. Carrying the list costs nothing: it is the same objects, already in a store.
          */
         public Table(String[] headers, String[][] cells) {
-            this(headers, cells, null, null, null);
+            this(headers, wrap(cells), null);
         }
 
         public Table(String[] headers, String[][] cells, EntityList<Entity> entities) {
-            this(headers, cells, null, null, entities);
+            this(headers, wrap(cells), entities);
+        }
+
+        /** Strings alone, for a caller that has only strings: every cell an ordinary value. */
+        private static Value[][] wrap(String[][] cells) {
+            if (cells == null)
+                return null;
+            Value[][] values = new Value[cells.length][];
+            for (int r = 0; r < cells.length; r++) {
+                values[r] = new Value[cells[r].length];
+                for (int c = 0; c < cells[r].length; c++)
+                    values[r][c] = Value.text(cells[r][c]);
+            }
+            return values;
         }
 
         /**
-         * Whether that cell holds an IDENTITY -- `Organization 242` -- and not a value of its own.
+         * The text of every cell, which is what a printed grid or a delimited export writes.
          *
-         * <p>RECORDED WHEN THE CELL IS BUILT, where the value is still an object and the answer is a
-         * type test. It cannot be recovered from the string afterwards: `Organization 242` is a
-         * perfectly ordinary thing for a text column to contain, and a reader that went looking for
-         * the shape of one would be identifying a thing by what it resembles -- which is how a check
-         * in this repository once started failing because a comment moved a line.
+         * <p>Derived rather than stored, so the text a cell shows and the kind it reports come from
+         * one place and cannot drift apart.
          */
+        public String[][] cells() {
+            if (values == null)
+                return new String[0][];
+            String[][] cells = new String[values.length][];
+            for (int r = 0; r < values.length; r++) {
+                cells[r] = new String[values[r].length];
+                for (int c = 0; c < values[r].length; c++)
+                    cells[r][c] = values[r][c].text();
+            }
+            return cells;
+        }
+
+        /** Which cells hold an identity, for a caller that wants the whole mask. */
+        public boolean[][] references() {
+            if (values == null)
+                return null;
+            boolean[][] marks = new boolean[values.length][];
+            for (int r = 0; r < values.length; r++) {
+                marks[r] = new boolean[values[r].length];
+                for (int c = 0; c < values[r].length; c++)
+                    marks[r][c] = values[r][c].isReference();
+            }
+            return marks;
+        }
+
+        /** What that cell held, or null where nothing recorded it or the indices are out of range. */
+        public Value value(int row, int column) {
+            return values != null && row >= 0 && row < values.length
+                   && column >= 0 && column < values[row].length ? values[row][column] : null;
+        }
+
+        /** Whether that cell holds an IDENTITY -- `Organization 242` -- and not a value of its own. */
         public boolean isReference(int row, int column) {
-            return references != null && row >= 0 && row < references.length
-                   && column >= 0 && column < references[row].length && references[row][column];
+            Value value = value(row, column);
+            return value != null && value.isReference();
         }
 
-        /**
-         * Whether that cell held a NUMBER, recorded where the value still had a type.
-         *
-         * <p>Not recoverable from the string either, and the failure is worse than a mis-drawn cell:
-         * a text column of postcodes, part numbers or phone numbers parses as numeric and would be
-         * read back as arithmetic by whatever believed it. The question is what the value WAS.
-         */
+        /** Whether that cell held a NUMBER, and so is read from its last digit. */
         public boolean isNumber(int row, int column) {
-            return numbers != null && row >= 0 && row < numbers.length
-                   && column >= 0 && column < numbers[row].length && numbers[row][column];
+            Value value = value(row, column);
+            return value != null && value.isNumber();
         }
     }
 
@@ -194,21 +306,13 @@ public final class DqlEntityTable {
                 String header = String.valueOf(fields[c]);
                 headers[c] = header == null || header.isBlank() ? "col" + c : header;
             }
-            String[][] cells = new String[entities.size()][fields.length];
-            boolean[][] references = new boolean[entities.size()][fields.length];
-            boolean[][] numbers = new boolean[entities.size()][fields.length];
+            Value[][] values = new Value[entities.size()][fields.length];
             for (int r = 0; r < entities.size(); r++) {
                 Entity entity = entities.get(r);
-                for (int c = 0; c < fields.length; c++) {
-                    Object value = cellValue(entity, fields[c]);
-                    references[r][c] = value instanceof EntityId;
-                    numbers[r][c] = value instanceof Number;
-                    cells[r][c] = value == null ? ""
-                                : references[r][c] ? name((EntityId) value)
-                                : String.valueOf(value);
-                }
+                for (int c = 0; c < fields.length; c++)
+                    values[r][c] = Value.of(cellValue(entity, fields[c]));
             }
-            return new Table(headers, cells, references, numbers, entities);
+            return new Table(headers, values, entities);
         } catch (RuntimeException e) {
             return null;
         }
