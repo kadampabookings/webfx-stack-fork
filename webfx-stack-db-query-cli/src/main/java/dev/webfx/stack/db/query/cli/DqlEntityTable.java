@@ -5,6 +5,7 @@ import dev.webfx.stack.orm.datasourcemodel.service.DataSourceModelService;
 import dev.webfx.stack.orm.domainmodel.DataSourceModel;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.SqlCompiled;
 import dev.webfx.stack.orm.entity.Entity;
+import dev.webfx.stack.orm.entity.EntityId;
 import dev.webfx.stack.orm.entity.EntityList;
 import dev.webfx.stack.orm.entity.EntityStore;
 import dev.webfx.stack.orm.domainmodel.DomainField;
@@ -46,8 +47,14 @@ public final class DqlEntityTable {
     private DqlEntityTable() {
     }
 
-    /** Headings and cells, or null when this statement is not one to read as entities. */
-    public record Table(String[] headers, String[][] cells, EntityList<Entity> entities) {
+    /**
+     * Headings and cells, or null when this statement is not one to read as entities.
+     *
+     * @param references which cells hold an identity rather than a value of the entity's own -- see
+     *                   {@link #isReference}; null where nothing recorded it
+     */
+    public record Table(String[] headers, String[][] cells, boolean[][] references,
+                        EntityList<Entity> entities) {
 
         /**
          * The formatted table alone, for a caller with no use for the objects behind it.
@@ -57,8 +64,38 @@ public final class DqlEntityTable {
          * string formatting. Carrying the list costs nothing: it is the same objects, already in a store.
          */
         public Table(String[] headers, String[][] cells) {
-            this(headers, cells, null);
+            this(headers, cells, null, null);
         }
+
+        public Table(String[] headers, String[][] cells, EntityList<Entity> entities) {
+            this(headers, cells, null, entities);
+        }
+
+        /**
+         * Whether that cell holds an IDENTITY -- `Organization 242` -- and not a value of its own.
+         *
+         * <p>RECORDED WHEN THE CELL IS BUILT, where the value is still an object and the answer is a
+         * type test. It cannot be recovered from the string afterwards: `Organization 242` is a
+         * perfectly ordinary thing for a text column to contain, and a reader that went looking for
+         * the shape of one would be identifying a thing by what it resembles -- which is how a check
+         * in this repository once started failing because a comment moved a line.
+         */
+        public boolean isReference(int row, int column) {
+            return references != null && row >= 0 && row < references.length
+                   && column >= 0 && column < references[row].length && references[row][column];
+        }
+    }
+
+    /**
+     * An identity as a person reads it: the class, then the key.
+     *
+     * <p>ONE RULE FOR BOTH RENDERINGS. The explorer named an object this way while the table beside it
+     * printed {@code EntityId}'s own toString -- `ID[Organization:242]`, which is a debugger's
+     * spelling of the same fact -- so the window said one thing in the graph and another in the grid
+     * about the very same object. It leaked into the CLI's printed grid and its delimited export too.
+     */
+    public static String name(EntityId id) {
+        return id.getDomainClass().getName() + " " + id.getPrimaryKey();
     }
 
     /**
@@ -144,14 +181,18 @@ public final class DqlEntityTable {
                 headers[c] = header == null || header.isBlank() ? "col" + c : header;
             }
             String[][] cells = new String[entities.size()][fields.length];
+            boolean[][] references = new boolean[entities.size()][fields.length];
             for (int r = 0; r < entities.size(); r++) {
                 Entity entity = entities.get(r);
                 for (int c = 0; c < fields.length; c++) {
                     Object value = cellValue(entity, fields[c]);
-                    cells[r][c] = value == null ? "" : String.valueOf(value);
+                    references[r][c] = value instanceof EntityId;
+                    cells[r][c] = value == null ? ""
+                                : references[r][c] ? name((EntityId) value)
+                                : String.valueOf(value);
                 }
             }
-            return new Table(headers, cells, entities);
+            return new Table(headers, cells, references, entities);
         } catch (RuntimeException e) {
             return null;
         }

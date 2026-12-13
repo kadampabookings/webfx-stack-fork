@@ -31,8 +31,9 @@ public final class DqlEntityTree {
     private DqlEntityTree() {}
 
     /** An entity written the way a person refers to one: its class, then its key. */
+    /** Where the grid gets it too, so the two cannot drift. */
     private static String name(EntityId id) {
-        return id.getDomainClass().getName() + " " + id.getPrimaryKey();
+        return DqlEntityTable.name(id);
     }
 
     /**
