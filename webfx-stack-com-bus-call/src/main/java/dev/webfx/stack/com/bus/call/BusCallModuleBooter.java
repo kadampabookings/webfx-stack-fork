@@ -31,6 +31,39 @@ public final class BusCallModuleBooter implements ApplicationModuleBooter {
      */
     private static List<BusCallEndpoint> deferredEndpoints;
 
+    /**
+     * Every endpoint this process registered, as {@code address -> implementation class}, in address order.
+     *
+     * <p><b>Why keep what the boot log already printed.</b> This is the only place that holds the whole set:
+     * {@link BusCallService#registerBusCallEndpoint} hands each address straight to the bus, which keeps
+     * handlers rather than an inventory, and the same call registers the client's push functions, so even a
+     * bus-side registry would not be a list of the server's operations. A catalogue built any other way is a
+     * second opinion -- a source scan reports what some tree would wire, a generated metafile what the last
+     * {@code webfx update} thought, and this server's deploy does not run one. This list is what this process
+     * actually answers on.
+     *
+     * <p>Strings rather than the endpoints themselves, deliberately: an endpoint holds its function, and a
+     * function closes over whatever its module gave it. Nothing that reads a catalogue needs that, and a
+     * static list of live endpoints would keep every one of them reachable for the life of the process.
+     *
+     * <p>Assigned once, during the boot, and never mutated afterwards -- so it needs no synchronisation and no
+     * concurrent collection, which matters because this class compiles for the GWT client too, where the
+     * emulated JRE has no {@code CopyOnWriteArrayList}.
+     */
+    private static List<String> registeredEndpoints = java.util.Collections.emptyList();
+
+    /**
+     * Every endpoint registered in this process, each as {@code address -> implementation class}.
+     *
+     * <p>Empty before the boot of this module, and on a command-line program until
+     * {@link #registerDeferredEndpoints()} runs: a CLI keeps its endpoints aside rather than registering them,
+     * and until it does, this process has registered nothing. That is the honest answer, not a defect -- the
+     * list says what is registered, not what could be.
+     */
+    public static List<String> getRegisteredEndpoints() {
+        return registeredEndpoints;
+    }
+
     @Override
     public void bootModule() {
         List<BusCallEndpoint> endpoints = Collections.listOf(ServiceLoader.load(BusCallEndpoint.class));
@@ -82,8 +115,13 @@ public final class BusCallModuleBooter implements ApplicationModuleBooter {
     }
 
     private static void registerEndpoints(List<BusCallEndpoint> endpoints) {
-        for (BusCallEndpoint<?, ?> endpoint : endpoints)
+        List<String> registered = new java.util.ArrayList<>(endpoints.size());
+        for (BusCallEndpoint<?, ?> endpoint : endpoints) {
             BusCallService.registerBusCallEndpoint(endpoint);
+            // AFTER the registration, so an endpoint whose registration throws is not reported as registered.
+            registered.add(toText(endpoint));
+        }
+        registeredEndpoints = java.util.Collections.unmodifiableList(registered);
     }
 
     private static String toText(BusCallEndpoint endpoint) {
