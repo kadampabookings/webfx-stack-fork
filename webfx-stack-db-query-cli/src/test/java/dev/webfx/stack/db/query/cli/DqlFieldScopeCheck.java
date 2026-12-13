@@ -39,10 +39,16 @@ public final class DqlFieldScopeCheck {
     private static final Map<String, Set<String>> FIELDS = Map.of(
         "AllocationRule", Set.of("active", "organization"),
         "Book", Set.of("name", "code"),
+        // DELIBERATELY WITHOUT `name`. The group bug hid behind a coincidence in the real model --
+        // Organization has a `name` of its own, so `country.(name, …)` resolved against the root and
+        // came out amber anyway. Here the root has no twin, so a group resolved against the wrong
+        // owner has nowhere to hide.
         "DocumentLine", Set.of("site", "siteOrd"),
-        "Site", Set.of("name", "id"));
+        "Site", Set.of("name", "id", "area"),
+        "Area", Set.of("name"));
 
-    private static final Map<String, String> FOREIGN = Map.of("DocumentLine.site", "Site");
+    private static final Map<String, String> FOREIGN =
+        Map.of("DocumentLine.site", "Site", "Site.area", "Area");
 
     private static final Vocabulary WORDS = new Vocabulary(FIELDS.keySet(),
         Set.of("name", "code", "active", "organization", "site", "siteOrd", "id"),
@@ -111,6 +117,41 @@ public final class DqlFieldScopeCheck {
               ownerOf("select b.name from Book b", 9) == null);
         check("and neither does a class name",
               ownerOf("select name from Book", 17) == null);
+
+        section("a `.( … )` group is scoped by the field it hangs off:");
+        // THE WHOLE POINT, in one line. Neither name is a field of DocumentLine; both are reached
+        // through `site`, and before this they were both drawn plain for being asked of the root.
+        colours("both items of a group resolve from the field, not from the root",
+                "select site.(name, id) from DocumentLine",
+                "KKKKKK FFFF..FFFF. FF. KKKK CCCCCCCCCCCC");
+        colours("and an item may hop on from there",
+                "select site.(name, area.name) from DocumentLine",
+                "KKKKKK FFFF..FFFF. FFFF.FFFF. KKKK CCCCCCCCCCCC");
+        // Swapping them is how the cause was pinned down: if the comma were breaking it, the plain
+        // one would stay on the right. It moved, so it was the parenthesis.
+        colours("in either order, which is what says the comma was never the problem",
+                "select site.(area.name, name) from DocumentLine",
+                "KKKKKK FFFF..FFFF.FFFF. FFFF. KKKK CCCCCCCCCCCC");
+        colours("a group of a group is still just paths from an owner",
+                "select site.(name, area.(name)) from DocumentLine",
+                "KKKKKK FFFF..FFFF. FFFF..FFFF.. KKKK CCCCCCCCCCCC");
+        // A field the owner has not got is plain INSIDE a group exactly as it is outside one.
+        colours("and a name the field's class has not got is still plain",
+                "select site.(name, code) from DocumentLine",
+                "KKKKKK FFFF..FFFF. ..... KKKK CCCCCCCCCCCC");
+        colours("a group hanging off a field that did not resolve resolves nothing",
+                "select wibble.(name, id) from DocumentLine",
+                "KKKKKK ............. ... KKKK CCCCCCCCCCCC");
+        // Somebody is halfway through typing one of these most of the time it is looked at.
+        // Not scoped, and that is the point: a half-typed group is coloured by the flat rules it
+        // always was, and `from` and the class after it keep theirs.
+        colours("an unclosed group is not yet a group, and leaves the line alone",
+                "select site.(name, id from DocumentLine",
+                "KKKKKK FFFF....... .. KKKK CCCCCCCCCCCC");
+        check("an item carries the class it resolved against, not the root",
+              "Site".equals(ownerOf("select site.(name, id) from DocumentLine", 13)));
+        check("and one a hop further carries the class IT landed on",
+              "Area".equals(ownerOf("select site.(name, area.name) from DocumentLine", 24)));
 
         section("giving up means the old colours, not none:");
         check("the alias statement still colours its class and keywords",

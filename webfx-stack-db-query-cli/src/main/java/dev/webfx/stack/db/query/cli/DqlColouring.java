@@ -323,27 +323,113 @@ public final class DqlColouring {
         Token head = tokens.get(at);
         if (head.sym() != ExpressionSymbols.IDENTIFIER || words.classNames().contains(head.text()))
             return -1;
-        List<Token> path = new ArrayList<>();
-        path.add(head);
+        return walk(tokens, at, rootClass, words, spans);
+    }
+
+    /**
+     * One path from {@code owner}, hop by hop, DESCENDING INTO a {@code .( … )} group.
+     *
+     * <p>The group is why this is a walk and not a list. It used to collect {@code a.b.c} into a list
+     * first and resolve the hops afterwards, which cannot express {@code country.(name,
+     * continent.name)}: at {@code country.} it wanted a name and found {@code (}, so it stopped there
+     * and every name inside the parentheses was left to be resolved against the statement's ROOT class
+     * instead of against Country.
+     *
+     * <p><b>That misdrew quietly, which is the part worth remembering.</b> In
+     * {@code select country.(name, continent.name) from Organization} the {@code name} came out amber
+     * — correctly coloured, and for the wrong reason: Organization has a {@code name} of its own, so
+     * it resolved by coincidence. The span said {@code of Organization} while the operator read it as
+     * Country's. {@code continent} had no such twin, so it went plain, and a field written correctly
+     * drawn plain is this colourer telling the operator the schema disagrees with them when it does
+     * not — the one error {@link #spans} says it must never make. Swapping the two items inside the
+     * group moved the plain one, which is how it was pinned down: not the comma, the parenthesis.
+     *
+     * @return the index of the last token judged — the closing parenthesis where a group was entered
+     */
+    private static int walk(List<Token> tokens, int at, String owner, Vocabulary words,
+                            List<Span> spans) {
+        String reached = hop(tokens.get(at), owner, words, spans);
         int last = at;
-        while (last + 2 < tokens.size() && ".".equals(tokens.get(last + 1).text())
-               && tokens.get(last + 2).sym() == ExpressionSymbols.IDENTIFIER) {
-            path.add(tokens.get(last + 2));
-            last += 2;
-        }
-        String owner = rootClass;
-        for (Token step : path) {
-            if (owner != null && words.schema().hasField(owner, step.text())) {
-                // THE OWNER TRAVELS WITH THE SPAN, which is the whole reason this knows it: the caller
-                // can then ask about THIS field of THIS class -- a column denied on an otherwise
-                // readable class, say -- which `name` alone could never identify.
-                spans.add(new Span(step.start(), step.end(), Kind.FIELD, owner));
-                owner = words.schema().targetOf(owner, step.text());
-            } else {
-                owner = null;
+        while (last + 2 < tokens.size() && ".".equals(tokens.get(last + 1).text())) {
+            Token after = tokens.get(last + 2);
+            if (after.sym() == ExpressionSymbols.IDENTIFIER) {
+                reached = hop(after, reached, words, spans);
+                last += 2;
+                continue;
             }
+            if ("(".equals(after.text())) {
+                // A GROUP WITH NO CLOSE IS NOT YET A GROUP. Entering one anyway means hunting for a
+                // `)` that is not there, which consumes the rest of the line -- `from` stops being a
+                // keyword and the class after it stops being a class, in the state somebody is in for
+                // every keystroke of typing one. Left alone, the fragment is coloured by the ordinary
+                // flat rules exactly as it was before any of this, and the line past it is untouched.
+                int close = closeOf(tokens, last + 2);
+                if (close < 0)
+                    break;
+                return group(tokens, last + 2, close, reached, words, spans);
+            }
+            break;
         }
         return last;
+    }
+
+    /**
+     * One hop: its span, and the class it lands on.
+     *
+     * <p>Null where it does not resolve, and null travels: once a step fails the owner is lost, so the
+     * rest of the path is plain too and not merely unjudged. A path hanging off a name the class does
+     * not have is wrong at every hop.
+     */
+    private static String hop(Token step, String owner, Vocabulary words, List<Span> spans) {
+        if (owner == null || !words.schema().hasField(owner, step.text()))
+            return null;
+        // THE OWNER TRAVELS WITH THE SPAN, which is the whole reason this knows it: the caller
+        // can then ask about THIS field of THIS class -- a column denied on an otherwise
+        // readable class, say -- which `name` alone could never identify.
+        spans.add(new Span(step.start(), step.end(), Kind.FIELD, owner));
+        return words.schema().targetOf(owner, step.text());
+    }
+
+    /**
+     * Every item of {@code a.( x, y.z )}, each resolved from the class {@code a} reached.
+     *
+     * <p>Items are not separated here and the comma is never looked at: every identifier inside is a
+     * path from the same owner, so walking each one in turn is the whole rule. Nesting falls out of
+     * it, because an item that is itself a group is walked by {@link #walk} and comes back with its
+     * own closing parenthesis already behind it.
+     *
+     * <p>An identifier that is not a field of the owner -- a function's name, say -- simply does not
+     * resolve and is drawn plain, which is what it was before anything here looked at it.
+     *
+     * @return the index of the matching close
+     */
+    private static int group(List<Token> tokens, int open, int close, String owner, Vocabulary words,
+                             List<Span> spans) {
+        int at = open + 1;
+        while (at < close) {
+            Token token = tokens.get(at);
+            if (token.sym() == ExpressionSymbols.IDENTIFIER
+                && !words.classNames().contains(token.text())) {
+                // walk() never returns less than the index it was given, so this always advances.
+                at = walk(tokens, at, owner, words, spans) + 1;
+                continue;
+            }
+            at++;
+        }
+        return close;
+    }
+
+    /** The {@code )} matching the {@code (} at {@code open}, or -1 where the line has none yet. */
+    private static int closeOf(List<Token> tokens, int open) {
+        int depth = 0;
+        for (int at = open; at < tokens.size(); at++) {
+            String text = tokens.get(at).text();
+            if ("(".equals(text))
+                depth++;
+            else if (")".equals(text) && --depth == 0)
+                return at;
+        }
+        return -1;
     }
 
     /**
