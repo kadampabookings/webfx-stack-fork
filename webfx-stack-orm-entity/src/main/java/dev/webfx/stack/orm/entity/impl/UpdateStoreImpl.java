@@ -70,16 +70,41 @@ public final class UpdateStoreImpl extends EntityStoreImpl implements UpdateStor
         this.submitScope = submitScope;
     }
 
+    /**
+     * ONE PLACE THAT SAYS WHAT A SUBMIT IS MADE OF, so the preview and the submit cannot differ in
+     * what they pass. Two call sites assembling these five arguments would be two chances to disagree,
+     * and the disagreement would show up as a reader approving one thing and the server being sent
+     * another.
+     */
+    private EntityChangesToSubmitBatchGenerator.BatchGenerator batchGenerator(
+            EntityChanges changes, int priority, SubmitArgument... initialSubmits) {
+        return EntityChangesToSubmitBatchGenerator.createSubmitBatchGenerator(
+            changes, getDataSourceModel(), submitScope, priority, initialSubmits);
+    }
+
+    @Override
+    public Batch<SubmitArgument> generateSubmitBatch(int priority, SubmitArgument... initialSubmits) {
+        return batchGenerator(getEntityChanges(), priority, initialSubmits).generate();
+    }
+
     @Override
     public Future<SubmitChangesResult> submitChanges(int priority, SubmitArgument... initialSubmits) {
         try {
             EntityChanges changes = getEntityChanges();
-            EntityChangesToSubmitBatchGenerator.BatchGenerator updateBatchGenerator = EntityChangesToSubmitBatchGenerator.
-                createSubmitBatchGenerator(changes, getDataSourceModel(), submitScope, priority, initialSubmits);
+            EntityChangesToSubmitBatchGenerator.BatchGenerator updateBatchGenerator =
+                batchGenerator(changes, priority, initialSubmits);
             Batch<SubmitArgument> argBatch = updateBatchGenerator.generate();
             Console.log("Executing submit batch " + Arrays.toStringWithLineFeeds(argBatch.getArray()));
             submitting = true;
-            return SubmitService.executeSubmitBatch(argBatch).compose(resBatch -> {
+            // CLEARED WHETHER IT LANDS OR NOT. compose() skips its lambda on a failure, so until now
+            // the flag was reset only on success and the catch below only covers a synchronous throw:
+            // one refused submit left the store "submitting" for the rest of its life, and every later
+            // change printed a warning and a stack trace about inconsistent state that was not true.
+            // A refusal is an ordinary outcome -- a value the server will not take, a caller without
+            // the right -- and a store that cannot be used again after one is a store that cannot be
+            // corrected and re-sent.
+            return SubmitService.executeSubmitBatch(argBatch).onFailure(refused -> submitting = false)
+                .compose(resBatch -> {
                 // TODO: perf optimization: make these steps optional if not required by application code
                 markChangesAsCommitted();
                 SubmitChangesResult result = new SubmitChangesResult(changes, resBatch, updateBatchGenerator.getNewEntityIdIndexInBatch(), updateBatchGenerator.getNewEntityIdIndexInGeneratedKeys());
