@@ -226,6 +226,20 @@ public final class DqlEntityTree {
             return !row && opensOnto != null;
         }
 
+        /**
+         * Whether this line's value is a yes or a no.
+         *
+         * <p>The same question {@code DqlEntityTable.Value.isBoolean} answers for a cell, asked of a
+         * line, so the grid and the graph can draw a flag alike. A caller that can only print keeps
+         * using {@link #value()}, which still spells "true" or "false".
+         *
+         * <p>A null is NOT a no and does not answer true here: it has no value to be asked about, and
+         * a box drawn for it would state something the row never said.
+         */
+        public boolean isBoolean() {
+            return value instanceof Boolean;
+        }
+
         /** Whether this line's value is an empty answer rather than a value somebody stored. */
         public boolean empty() {
             return opensOnto == null && value == null;
