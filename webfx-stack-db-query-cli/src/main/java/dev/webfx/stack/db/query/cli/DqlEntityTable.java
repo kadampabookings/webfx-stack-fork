@@ -52,9 +52,11 @@ public final class DqlEntityTable {
      *
      * @param references which cells hold an identity rather than a value of the entity's own -- see
      *                   {@link #isReference}; null where nothing recorded it
+     * @param numbers    which cells held a number -- see {@link #isNumber}; null where nothing
+     *                   recorded it
      */
     public record Table(String[] headers, String[][] cells, boolean[][] references,
-                        EntityList<Entity> entities) {
+                        boolean[][] numbers, EntityList<Entity> entities) {
 
         /**
          * The formatted table alone, for a caller with no use for the objects behind it.
@@ -64,11 +66,11 @@ public final class DqlEntityTable {
          * string formatting. Carrying the list costs nothing: it is the same objects, already in a store.
          */
         public Table(String[] headers, String[][] cells) {
-            this(headers, cells, null, null);
+            this(headers, cells, null, null, null);
         }
 
         public Table(String[] headers, String[][] cells, EntityList<Entity> entities) {
-            this(headers, cells, null, entities);
+            this(headers, cells, null, null, entities);
         }
 
         /**
@@ -83,6 +85,18 @@ public final class DqlEntityTable {
         public boolean isReference(int row, int column) {
             return references != null && row >= 0 && row < references.length
                    && column >= 0 && column < references[row].length && references[row][column];
+        }
+
+        /**
+         * Whether that cell held a NUMBER, recorded where the value still had a type.
+         *
+         * <p>Not recoverable from the string either, and the failure is worse than a mis-drawn cell:
+         * a text column of postcodes, part numbers or phone numbers parses as numeric and would be
+         * read back as arithmetic by whatever believed it. The question is what the value WAS.
+         */
+        public boolean isNumber(int row, int column) {
+            return numbers != null && row >= 0 && row < numbers.length
+                   && column >= 0 && column < numbers[row].length && numbers[row][column];
         }
     }
 
@@ -182,17 +196,19 @@ public final class DqlEntityTable {
             }
             String[][] cells = new String[entities.size()][fields.length];
             boolean[][] references = new boolean[entities.size()][fields.length];
+            boolean[][] numbers = new boolean[entities.size()][fields.length];
             for (int r = 0; r < entities.size(); r++) {
                 Entity entity = entities.get(r);
                 for (int c = 0; c < fields.length; c++) {
                     Object value = cellValue(entity, fields[c]);
                     references[r][c] = value instanceof EntityId;
+                    numbers[r][c] = value instanceof Number;
                     cells[r][c] = value == null ? ""
                                 : references[r][c] ? name((EntityId) value)
                                 : String.valueOf(value);
                 }
             }
-            return new Table(headers, cells, references, entities);
+            return new Table(headers, cells, references, numbers, entities);
         } catch (RuntimeException e) {
             return null;
         }
