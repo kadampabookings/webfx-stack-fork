@@ -11,6 +11,8 @@ import dev.webfx.stack.orm.entity.EntityStore;
 import dev.webfx.stack.orm.domainmodel.DomainField;
 import dev.webfx.stack.orm.entity.query_result_to_entities.QueryResultToEntitiesMapper;
 import dev.webfx.stack.orm.expression.Expression;
+import dev.webfx.stack.orm.expression.terms.Dot;
+import dev.webfx.stack.orm.expression.terms.ExpressionArray;
 import dev.webfx.stack.orm.expression.terms.Select;
 
 /**
@@ -67,7 +69,13 @@ public final class DqlEntityTable {
      * @param kind  what the value WAS
      * @param parts a group's members, each with its own kind, recursively; null for everything else
      */
-    public record Value(String text, Kind kind, Value[] parts) {
+    /**
+     * @param path the dotted path from the row that produced this value — {@code country.name} for a
+     *             member of {@code country.(name, east)} — or null where the caller had no expression
+     *             to name it by. A caller holding pending edits looks them up by this: without it, a
+     *             group cell can draw a member but cannot ask whether that member has been changed.
+     */
+    public record Value(String text, Kind kind, Value[] parts, String path) {
 
         /** What a cell held. */
         public enum Kind { IDENTITY, NUMBER, GROUP, OTHER }
@@ -99,31 +107,72 @@ public final class DqlEntityTable {
          * keep the member, so anything that wants to know a member was absent still can.
          */
         static Value of(Object value) {
+            return of(value, null, "");
+        }
+
+        /**
+         * The same, naming each value by the path it came from.
+         *
+         * @param field  the select item this value was read for, or null when there is none
+         * @param prefix what that expression hangs off, which is "" at the top of a row and
+         *               {@code country} inside {@code country.(name, east)} — carried down so a
+         *               member of a member still spells its whole path
+         */
+        static Value of(Object value, Expression<?> field, String prefix) {
+            String path = pathOf(field, prefix);
             if (value == null)
-                return new Value("", Kind.OTHER, null);
+                return new Value("", Kind.OTHER, null, path);
             if (value instanceof EntityId id)
-                return new Value(name(id), Kind.IDENTITY, null);
+                return new Value(name(id), Kind.IDENTITY, null, path);
             if (value instanceof Number)
-                return new Value(String.valueOf(value), Kind.NUMBER, null);
+                return new Value(String.valueOf(value), Kind.NUMBER, null, path);
             if (value instanceof Object[] array) {
+                Expression<?>[] members = membersOf(field);
+                String inside = groupPrefix(field, prefix);
                 Value[] parts = new Value[array.length];
                 StringBuilder joined = new StringBuilder();
                 for (int i = 0; i < array.length; i++) {
-                    parts[i] = of(array[i]);
+                    parts[i] = of(array[i],
+                                  members == null || i >= members.length ? null : members[i], inside);
                     if (parts[i].text().isEmpty())
                         continue;
                     if (joined.length() > 0)
                         joined.append(JOIN);
                     joined.append(parts[i].text());
                 }
-                return new Value(joined.toString(), Kind.GROUP, parts);
+                return new Value(joined.toString(), Kind.GROUP, parts, path);
             }
-            return new Value(String.valueOf(value), Kind.OTHER, null);
+            return new Value(String.valueOf(value), Kind.OTHER, null, path);
+        }
+
+        /** This value's whole path: what it is called, under whatever it hangs off. */
+        private static String pathOf(Expression<?> field, String prefix) {
+            if (field == null)
+                return null;
+            String own = String.valueOf(field);
+            return prefix == null || prefix.isEmpty() ? own : prefix + "." + own;
+        }
+
+        /** The select items inside a group, or null where this item is not one. */
+        private static Expression<?>[] membersOf(Expression<?> field) {
+            if (field instanceof ExpressionArray<?> array)
+                return array.getExpressions();
+            if (field instanceof Dot<?> dot && dot.getRight() instanceof ExpressionArray<?> array)
+                return array.getExpressions();
+            return null;
+        }
+
+        /** What a group's members hang off: {@code country} for {@code country.(name, east)}. */
+        private static String groupPrefix(Expression<?> field, String prefix) {
+            String own = field instanceof Dot<?> dot ? String.valueOf(dot.getLeft()) : "";
+            if (own.isEmpty())
+                return prefix == null ? "" : prefix;
+            return prefix == null || prefix.isEmpty() ? own : prefix + "." + own;
         }
 
         /** A value that is only text — what a caller with nothing but strings can say about a cell. */
         static Value text(String text) {
-            return new Value(text == null ? "" : text, Kind.OTHER, null);
+            return new Value(text == null ? "" : text, Kind.OTHER, null, null);
         }
     }
 
@@ -310,7 +359,7 @@ public final class DqlEntityTable {
             for (int r = 0; r < entities.size(); r++) {
                 Entity entity = entities.get(r);
                 for (int c = 0; c < fields.length; c++)
-                    values[r][c] = Value.of(cellValue(entity, fields[c]));
+                    values[r][c] = Value.of(cellValue(entity, fields[c]), fields[c], "");
             }
             return new Table(headers, values, entities);
         } catch (RuntimeException e) {
