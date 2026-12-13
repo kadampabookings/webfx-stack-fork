@@ -149,6 +149,19 @@ public final class DqlEntityEdit {
         return storedField(parse(path), rowClass) != null;
     }
 
+    /**
+     * Whether that path writes a field whose values are TEXT.
+     *
+     * <p>For a caller that renders a value and must decide whether to put quotes round it. The
+     * question cannot be answered from the value: a field holding null previews as {@code null}
+     * whatever its type, so a reader guessing from what is stored would leave the quotes off the
+     * first thing ever typed into an empty text column.
+     */
+    public boolean textual(String path) {
+        DomainField field = storedField(parse(path), rowClass);
+        return field != null && field.getType() instanceof PrimType prim && prim == PrimType.STRING;
+    }
+
     private DomainField fieldOf(int column) {
         return columns == null || column < 0 || column >= columns.length ? null
              : storedField(columns[column], rowClass);
