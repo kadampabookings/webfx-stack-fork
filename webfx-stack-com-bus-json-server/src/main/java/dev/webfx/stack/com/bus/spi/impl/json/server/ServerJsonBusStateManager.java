@@ -23,6 +23,9 @@ public final class ServerJsonBusStateManager implements JsonBusConstants {
 
     private final static boolean LOG_RAW_MESSAGES = false;
 
+    // One line per server run, not one per frame: the shape that triggers it is chosen by the caller.
+    private static boolean unstampableStateReported;
+
     public static void initialiseStateManagement(Bus serverJsonBus) {
         // We register at PING_STATE_ADDRESS a handler that just replies to the client who sent that ping state with an
         // empty body. What's important here is not the body, but the triggering of the state mechanism that will
@@ -59,6 +62,19 @@ public final class ServerJsonBusStateManager implements JsonBusConstants {
             // Stamped BEFORE the session sync so everything past this point, including the sync's own
             // decisions, sees it. A message that arrived with no state at all gets one created here: the
             // absence of a state header must not be a way to arrive unstamped.
+            // A state this method cannot WRITE to is a state it cannot stamp, and the stamp is the whole
+            // point of the paragraph above. decodeState hands back the header's RAW STRING when it does not
+            // parse as a JSON object, and setStateAttribute does nothing at all to a String — so both stamps
+            // below would silently fail to land, and the message would travel on bearing no origin, which
+            // every reader of isClientOrigin() reads as "the server did this". MEASURED against the built
+            // server rather than reasoned about: state headers of x, [], 123 and "x" each decode to a String,
+            // and each still reports isClientOrigin() == false after being stamped.
+            //
+            // Discarded rather than carried, because such a state tells the server nothing to begin with:
+            // every attribute read on it returns null, so there is nothing in it to preserve. Nothing
+            // legitimate sends one — a client builds its state with createEmptyState — and a message that
+            // arrives with no state at all is already handled, on the very next line, by creating one.
+            originalState = discardIfUnstampable(originalState);
             originalState = StateAccessor.setClientOrigin(originalState, true);
             // The caller's address, under the same rule: overwritten, null included, so a client cannot name its own.
             StateAccessor.setClientAddress(originalState, clientAddress);
@@ -90,6 +106,24 @@ public final class ServerJsonBusStateManager implements JsonBusConstants {
         // We tell the message delivery can now continue into the client and return the serverSession (not sure if the serverSession
         // object is useful - the most important thing is to complete this asynchronous operation so the delivery can go on)
         return Future.succeededFuture(serverSession);
+    }
+
+    /**
+     * The incoming state, or null when it is one this class could not stamp — in which case the caller
+     * creates a fresh one, as it already does for a message that arrives with no state at all.
+     *
+     * <p>Public so that a check can exercise it without standing up a session; the rule it carries is part of
+     * what this class promises, not a test hook.
+     */
+    public static Object discardIfUnstampable(Object decodedState) {
+        if (decodedState == null || decodedState instanceof AstObject)
+            return decodedState;
+        if (!unstampableStateReported) {
+            unstampableStateReported = true;
+            Console.log("🛡 Discarded an incoming state the bridge could not stamp, and created a fresh one in"
+                        + " its place. Reported once per server run.");
+        }
+        return null;
     }
 
     public static void setJsonRawMessageState(AstObject rawJsonMessage, AstObject headers, Object state) {
