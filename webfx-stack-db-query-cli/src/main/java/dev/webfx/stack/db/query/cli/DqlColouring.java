@@ -57,7 +57,12 @@ public final class DqlColouring {
     public enum Kind { KEYWORD, CLASS, FIELD, PARAMETER, COMMENT }
 
     /** A half-open range of the line, {@code [start, end)}, and what it is. */
-    public record Span(int start, int end, Kind kind) {
+    public record Span(int start, int end, Kind kind, String owner) {
+
+        /** A span that resolved against no class: every kind but a scoped FIELD. */
+        public Span(int start, int end, Kind kind) {
+            this(start, end, kind, null);
+        }
     }
 
     /**
@@ -68,7 +73,27 @@ public final class DqlColouring {
      * {@code listing_*} fields on {@code Document} no longer parse, printing a stack trace per field.
      * See {@link DomainModelDescription#typeName}, which documents the 3,356-line flood that discovered it.
      */
-    public record Vocabulary(Set<String> classNames, Set<String> fieldNames) {
+    /**
+     * What a field name is resolved against, when the statement says which class to resolve it from.
+     *
+     * <p>An interface rather than the model itself so this class keeps knowing nothing about how a
+     * model is loaded, and so a check can hand it three classes it wrote by hand.
+     */
+    public interface Schema {
+
+        /** Whether that class has a field of that name — the model's own answer, by name. */
+        boolean hasField(String className, String fieldName);
+
+        /** The class that field points at, or null when it is not a foreign key (or not a field). */
+        String targetOf(String className, String fieldName);
+    }
+
+    public record Vocabulary(Set<String> classNames, Set<String> fieldNames, Schema schema) {
+
+        /** Without a schema: every field name in the model, belonging to no class in particular. */
+        public Vocabulary(Set<String> classNames, Set<String> fieldNames) {
+            this(classNames, fieldNames, null);
+        }
 
         /** What a window with no domain model loaded colours: keywords only. */
         public static final Vocabulary EMPTY = new Vocabulary(Set.of(), Set.of());
@@ -80,11 +105,35 @@ public final class DqlColouring {
                 if (classes.isEmpty())
                     return EMPTY;
                 Set<String> classNames = new HashSet<>(), fieldNames = new HashSet<>();
+                java.util.Map<String, DomainClass> byName = new java.util.HashMap<>();
                 for (DomainClass domainClass : classes) {
                     classNames.add(domainClass.getName());
+                    byName.put(domainClass.getName(), domainClass);
                     domainClass.getFields().forEach(f -> fieldNames.add(f.getName()));
                 }
-                return new Vocabulary(classNames, fieldNames);
+                // THE MODEL ANSWERS, not a copy of it: getFieldSilently is keyed by the very name DQL
+                // writes, and getForeignClass returns null for a field that is not a foreign key rather
+                // than throwing -- both confirmed against the real model before this was written.
+                return new Vocabulary(classNames, fieldNames, new Schema() {
+                    @Override
+                    public boolean hasField(String className, String fieldName) {
+                        DomainClass owner = byName.get(className);
+                        return owner != null && owner.getFieldSilently(fieldName) != null;
+                    }
+
+                    @Override
+                    public String targetOf(String className, String fieldName) {
+                        DomainClass owner = byName.get(className);
+                        if (owner == null || owner.getFieldSilently(fieldName) == null)
+                            return null;
+                        try {
+                            DomainClass target = owner.getForeignClass(fieldName);
+                            return target == null ? null : target.getName();
+                        } catch (RuntimeException notAForeignKey) {
+                            return null;
+                        }
+                    }
+                });
             } catch (RuntimeException e) {
                 return EMPTY;
             }
@@ -123,6 +172,26 @@ public final class DqlColouring {
      * it only has to be told.
      */
     public static List<Span> spans(String line, Vocabulary vocabulary, boolean startsInsideBlockComment) {
+        return spans(line, vocabulary, startsInsideBlockComment, null);
+    }
+
+    /**
+     * The same, with the class this statement's field names belong to — so a name that is NOT one of
+     * its fields is left plain instead of coloured as a field of some other class.
+     *
+     * <p>Without a root class this is the old behaviour exactly: one flat set of every field name in
+     * the model, which colours {@code name} on {@code AllocationRule} amber though that class has no
+     * such field. With one, the model is asked, hop by hop for a dotted path.
+     *
+     * <p><b>It only ever demotes, and only when it is sure.</b> Finding the root is lexical (see
+     * {@link #rootClassOf}) and gives up at the first sign of a second scope, so the price of an alias
+     * or a subquery is the old behaviour, not a wrong one. A field written correctly is never drawn
+     * plain: that error would be the window lying about the schema, which is worse than the
+     * over-colouring it replaces — the over-colouring is only invisible to someone who already knows
+     * the model.
+     */
+    public static List<Span> spans(String line, Vocabulary vocabulary, boolean startsInsideBlockComment,
+                                   String rootClass) {
         List<Span> spans = new ArrayList<>();
         if (line == null || line.isEmpty())
             return spans;
@@ -140,6 +209,11 @@ public final class DqlColouring {
                 // The marker and its name are one thing on screen, so they are one span.
                 spans.add(new Span(token.start(), next.end(), Kind.PARAMETER));
                 i++;   // and the name is the parameter's, not a field that happens to share its spelling
+                continue;
+            }
+            int through = scoped(tokens, i, words, rootClass, spans);
+            if (through >= 0) {
+                i = through;   // the whole path was judged, dots and all
                 continue;
             }
             Kind kind = kindOf(token.sym(), token.text(), words);
@@ -229,6 +303,179 @@ public final class DqlColouring {
                 name.sym() == ExpressionSymbols.IDENTIFIER;
             default -> false;
         };
+    }
+
+    /**
+     * Colours a dotted path from the root class, and says which token it got through.
+     *
+     * <p>Returns -1 when it does not apply — no root, no schema, not an identifier, or a class name,
+     * which {@link #kindOf} is still the one to answer for. Otherwise every step that resolves gets a
+     * FIELD span and every step that does not gets NO span, which is what draws it plain.
+     *
+     * <p>Once a step fails, the rest of the path is plain too and not merely unjudged: the owner is
+     * lost, so {@code siteOrd.whatever} cannot be anything. That is the honest answer rather than a
+     * cautious one — a path hanging off a name the class does not have is wrong at every hop.
+     */
+    private static int scoped(List<Token> tokens, int at, Vocabulary words, String rootClass,
+                              List<Span> spans) {
+        if (rootClass == null || words.schema() == null)
+            return -1;
+        Token head = tokens.get(at);
+        if (head.sym() != ExpressionSymbols.IDENTIFIER || words.classNames().contains(head.text()))
+            return -1;
+        return walk(tokens, at, rootClass, words, spans);
+    }
+
+    /**
+     * One path from {@code owner}, hop by hop, DESCENDING INTO a {@code .( … )} group.
+     *
+     * <p>The group is why this is a walk and not a list. It used to collect {@code a.b.c} into a list
+     * first and resolve the hops afterwards, which cannot express {@code country.(name,
+     * continent.name)}: at {@code country.} it wanted a name and found {@code (}, so it stopped there
+     * and every name inside the parentheses was left to be resolved against the statement's ROOT class
+     * instead of against Country.
+     *
+     * <p><b>That misdrew quietly, which is the part worth remembering.</b> In
+     * {@code select country.(name, continent.name) from Organization} the {@code name} came out amber
+     * — correctly coloured, and for the wrong reason: Organization has a {@code name} of its own, so
+     * it resolved by coincidence. The span said {@code of Organization} while the operator read it as
+     * Country's. {@code continent} had no such twin, so it went plain, and a field written correctly
+     * drawn plain is this colourer telling the operator the schema disagrees with them when it does
+     * not — the one error {@link #spans} says it must never make. Swapping the two items inside the
+     * group moved the plain one, which is how it was pinned down: not the comma, the parenthesis.
+     *
+     * @return the index of the last token judged — the closing parenthesis where a group was entered
+     */
+    private static int walk(List<Token> tokens, int at, String owner, Vocabulary words,
+                            List<Span> spans) {
+        String reached = hop(tokens.get(at), owner, words, spans);
+        int last = at;
+        while (last + 2 < tokens.size() && ".".equals(tokens.get(last + 1).text())) {
+            Token after = tokens.get(last + 2);
+            if (after.sym() == ExpressionSymbols.IDENTIFIER) {
+                reached = hop(after, reached, words, spans);
+                last += 2;
+                continue;
+            }
+            if ("(".equals(after.text())) {
+                // A GROUP WITH NO CLOSE IS NOT YET A GROUP. Entering one anyway means hunting for a
+                // `)` that is not there, which consumes the rest of the line -- `from` stops being a
+                // keyword and the class after it stops being a class, in the state somebody is in for
+                // every keystroke of typing one. Left alone, the fragment is coloured by the ordinary
+                // flat rules exactly as it was before any of this, and the line past it is untouched.
+                int close = closeOf(tokens, last + 2);
+                if (close < 0)
+                    break;
+                return group(tokens, last + 2, close, reached, words, spans);
+            }
+            break;
+        }
+        return last;
+    }
+
+    /**
+     * One hop: its span, and the class it lands on.
+     *
+     * <p>Null where it does not resolve, and null travels: once a step fails the owner is lost, so the
+     * rest of the path is plain too and not merely unjudged. A path hanging off a name the class does
+     * not have is wrong at every hop.
+     */
+    private static String hop(Token step, String owner, Vocabulary words, List<Span> spans) {
+        if (owner == null || !words.schema().hasField(owner, step.text()))
+            return null;
+        // THE OWNER TRAVELS WITH THE SPAN, which is the whole reason this knows it: the caller
+        // can then ask about THIS field of THIS class -- a column denied on an otherwise
+        // readable class, say -- which `name` alone could never identify.
+        spans.add(new Span(step.start(), step.end(), Kind.FIELD, owner));
+        return words.schema().targetOf(owner, step.text());
+    }
+
+    /**
+     * Every item of {@code a.( x, y.z )}, each resolved from the class {@code a} reached.
+     *
+     * <p>Items are not separated here and the comma is never looked at: every identifier inside is a
+     * path from the same owner, so walking each one in turn is the whole rule. Nesting falls out of
+     * it, because an item that is itself a group is walked by {@link #walk} and comes back with its
+     * own closing parenthesis already behind it.
+     *
+     * <p>An identifier that is not a field of the owner -- a function's name, say -- simply does not
+     * resolve and is drawn plain, which is what it was before anything here looked at it.
+     *
+     * @return the index of the matching close
+     */
+    private static int group(List<Token> tokens, int open, int close, String owner, Vocabulary words,
+                             List<Span> spans) {
+        int at = open + 1;
+        while (at < close) {
+            Token token = tokens.get(at);
+            if (token.sym() == ExpressionSymbols.IDENTIFIER
+                && !words.classNames().contains(token.text())) {
+                // walk() never returns less than the index it was given, so this always advances.
+                at = walk(tokens, at, owner, words, spans) + 1;
+                continue;
+            }
+            at++;
+        }
+        return close;
+    }
+
+    /** The {@code )} matching the {@code (} at {@code open}, or -1 where the line has none yet. */
+    private static int closeOf(List<Token> tokens, int open) {
+        int depth = 0;
+        for (int at = open; at < tokens.size(); at++) {
+            String text = tokens.get(at).text();
+            if ("(".equals(text))
+                depth++;
+            else if (")".equals(text) && --depth == 0)
+                return at;
+        }
+        return -1;
+    }
+
+    /**
+     * The class a statement's field names resolve against, or null when that cannot be told for sure.
+     *
+     * <p>Lexical, and deliberately timid. A statement with two {@code from}s has two scopes and this
+     * says nothing; so does one with an alias after the class name, one that is not a {@code select},
+     * and one whose {@code from} names something the model does not. Null is not a failure — it is the
+     * old flat colouring, which is where this started.
+     *
+     * <p>Timid because of what the two mistakes cost. Saying nothing leaves a wrong field amber, which
+     * is exactly what happens today. Naming the wrong root would draw correctly-written fields plain,
+     * telling the operator the schema disagrees with them when it does not.
+     *
+     * <p>Comments are blanked first, so a {@code from} inside one is not a second scope, and the text
+     * is lexed a line at a time because the lexer's columns restart at each one.
+     */
+    public static String rootClassOf(String statement, Vocabulary vocabulary) {
+        if (statement == null || statement.isBlank())
+            return null;
+        Vocabulary words = vocabulary == null ? Vocabulary.EMPTY : vocabulary;
+        if (words.schema() == null || words.classNames().isEmpty())
+            return null;
+        List<Token> tokens = new ArrayList<>();
+        for (String line : DqlComments.blank(statement).split("\n", -1))
+            tokens.addAll(lex(line));
+        // A select and nothing else. An update or a delete names its table in lower case, which is not
+        // a class name, and the colourer has never pretended otherwise.
+        if (tokens.isEmpty() || !"select".equalsIgnoreCase(tokens.get(0).text()))
+            return null;
+        String root = null;
+        for (int i = 0; i < tokens.size(); i++) {
+            if (!"from".equalsIgnoreCase(tokens.get(i).text()))
+                continue;
+            if (root != null)
+                return null;                        // a subquery or a join: two scopes, so say nothing
+            Token name = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
+            if (name == null || !words.classNames().contains(name.text()))
+                return null;
+            Token after = i + 2 < tokens.size() ? tokens.get(i + 2) : null;
+            if (after != null && (after.sym() == ExpressionSymbols.IDENTIFIER
+                                  || "as".equalsIgnoreCase(after.text()) || ",".equals(after.text())))
+                return null;                        // an alias, or a comma join: names this cannot follow
+            root = name.text();
+        }
+        return root;
     }
 
     private static Kind kindOf(int symbolType, String text, Vocabulary words) {

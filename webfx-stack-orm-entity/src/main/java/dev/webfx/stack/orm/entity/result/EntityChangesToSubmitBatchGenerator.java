@@ -62,7 +62,28 @@ public final class EntityChangesToSubmitBatchGenerator {
 
     public static final class BatchGenerator {
 
-        final static Expression<?> WHERE_ID_EQUALS_PARAM = new Equals<>(IdExpression.singleton, ParameterReference.UNNAMED_PARAMETER_REFERENCE);
+        /**
+         * {@code where id = $n}, with n the slot the key sits in — <b>numbered, not a bare "?"</b>.
+         *
+         * <p>DQL has had two spellings for a bound value since it was written: {@code ?}, whose slot is
+         * its order of appearance, and {@code $n}, which names its slot. Generated writes used the
+         * first and the SQL they compile to has always used the second — {@code generateParameterToken}
+         * emits {@code $n} for every dialect — so the two halves of one statement disagreed about how a
+         * value finds its column, and only the printed half made a reader count question marks.
+         *
+         * <p>It also removes a guess from the layer that authorizes writes. A {@code ?} carries no
+         * index, so the submit interceptor had to infer each one's slot from its position in the
+         * compiled SQL, which counts EVERY {@code ?} including one inside a subquery; its own note says
+         * a statement shaped to shift those positions is exactly what would be used to make a rule read
+         * one row while the write lands on another. A numbered parameter is resolved directly, by
+         * index, through the path that already existed for it.
+         *
+         * <p>Not a shared constant any more, because an index is not shared: it depends on how many
+         * values the statement sets before it.
+         */
+        static Expression<?> whereIdEqualsParam(int slot) {
+            return new Equals<>(IdExpression.singleton, new ParameterReference<>(slot));
+        }
 
         private final EntityChanges changes;
         private final Object dataSourceId;
@@ -336,7 +357,8 @@ public final class EntityChangesToSubmitBatchGenerator {
         }
 
         void generateDelete(EntityId id) {
-            Delete<?> delete = new Delete<>(id.getDomainClass(), null, WHERE_ID_EQUALS_PARAM);
+            // The key is the only value a delete binds, so it is always the first slot.
+            Delete<?> delete = new Delete<>(id.getDomainClass(), null, whereIdEqualsParam(1));
             addToBatch(delete, id.getPrimaryKey());
         }
 
@@ -349,7 +371,9 @@ public final class EntityChangesToSubmitBatchGenerator {
                     for (Object fieldId : rs.getFieldIds(id))
                         if (fieldId != null) {
                             DomainField field = id.getDomainClass().getField(fieldId);
-                            assignments.add(new Equals(field, ParameterReference.UNNAMED_PARAMETER_REFERENCE));
+                            // The slot this value will sit in: one past what has been collected, since
+                            // the array is built in the same order the assignments are.
+                            assignments.add(new Equals(field, new ParameterReference<>(values.size() + 1)));
                             values.add(rs.getFieldValue(id, fieldId));
                         }
                     if (assignments.isEmpty() && !id.isNew())
@@ -360,7 +384,9 @@ public final class EntityChangesToSubmitBatchGenerator {
                         Insert insert = new Insert(id.getDomainClass(), setClause);
                         addToBatch(insert, values.isEmpty() ? null : values.toArray());
                     } else { // update statement
-                        Update update = new Update(id.getDomainClass(), setClause, WHERE_ID_EQUALS_PARAM);
+                        // The key goes last, after every value the statement sets.
+                        Update update = new Update(id.getDomainClass(), setClause,
+                                                   whereIdEqualsParam(values.size() + 1));
                         values.add(id.getPrimaryKey());
                         addToBatch(update, values.toArray());
                     }

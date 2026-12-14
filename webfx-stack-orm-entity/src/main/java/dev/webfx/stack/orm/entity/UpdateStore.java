@@ -1,5 +1,6 @@
 package dev.webfx.stack.orm.entity;
 
+import dev.webfx.platform.async.Batch;
 import dev.webfx.platform.async.Future;
 import dev.webfx.stack.db.datascope.DataScope;
 import dev.webfx.stack.db.submit.SubmitArgument;
@@ -73,6 +74,30 @@ public interface UpdateStore extends EntityStore {
      * {@code initialSubmits} keep their own priority.
      */
     Future<SubmitChangesResult> submitChanges(int priority, SubmitArgument... initialSubmits);
+
+    /**
+     * The statements {@link #submitChanges} would send, without sending them.
+     *
+     * <p><b>Built by the call that builds the submit's own batch, with the same arguments</b>, which is
+     * the whole point of it being here rather than in the caller. A preview assembled separately would
+     * be a second implementation of what the server is about to be told, and the one failure a preview
+     * must not have is disagreeing with what follows it — a reader who approves what they were shown
+     * has approved nothing if something else goes.
+     *
+     * <p>Generating twice is deliberate and safe: generation reads the pending changes and writes
+     * nothing back. A preview whose result was kept and submitted later would be the other way to get
+     * this wrong, since the changes can move between the two moments.
+     *
+     * @param priority       as {@link #submitChanges(int, SubmitArgument...)}
+     * @param initialSubmits as {@link #submitChanges(int, SubmitArgument...)}
+     * @return the batch, in the order it would be executed
+     */
+    Batch<SubmitArgument> generateSubmitBatch(int priority, SubmitArgument... initialSubmits);
+
+    /** The statements {@link #submitChanges} would send, at standard priority. */
+    default Batch<SubmitArgument> generateSubmitBatch(SubmitArgument... initialSubmits) {
+        return generateSubmitBatch(SubmitArgument.STANDARD_PRIORITY, initialSubmits);
+    }
 
     // Factory
 

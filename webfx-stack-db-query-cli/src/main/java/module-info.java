@@ -24,6 +24,7 @@ module webfx.stack.db.query.cli {
     requires webfx.stack.db.datasource;
     requires webfx.stack.db.query;
     requires webfx.stack.db.query.remote;
+    requires webfx.stack.db.submit;
     requires webfx.stack.orm.datasourcemodel.service;
     requires webfx.stack.orm.domainmodel;
     requires webfx.stack.orm.dql;
@@ -39,6 +40,7 @@ module webfx.stack.db.query.cli {
 
     // Used services
     uses dev.webfx.stack.db.query.spi.QueryServiceProvider;
+    uses dev.webfx.stack.db.submit.spi.SubmitServiceProvider;
 
     // Provided services
     provides dev.webfx.platform.boot.spi.ApplicationModuleBooter with dev.webfx.stack.db.query.cli.EphemeralSessionModuleBooter;

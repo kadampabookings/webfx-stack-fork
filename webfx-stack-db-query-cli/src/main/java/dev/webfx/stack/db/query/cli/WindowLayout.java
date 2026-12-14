@@ -38,10 +38,16 @@ public final class WindowLayout {
     private static final String DARK_MODE = "darkMode";
     private static final String PANEL = "panel";
     private static final String SHOW_STATEMENT = "showStatement";
+    private static final String RAW_READING = "rawReading";
+    private static final String EXPLORER_TREE = "explorerTree";
+    private static final String DQL_RUNTIME = "dqlRuntime";
+    private static final String ONLY_READABLE = "onlyReadable";
+    private static final String HISTORY_SHOWS_WRITES = "statementHistoryShowsWrites";
     private static final String RERUN_NEW_TAB = "rerunOpensNewTab";
     private static final String RERUN_CURRENT_SESSION = "rerunUsesCurrentSession";
     private static final String EDITOR_FONT_SIZE = "editorFontSize";
     private static final String TIMEOUT_SECONDS = "statementTimeoutSeconds";
+    private static final String HISTORY_LIMIT = "statementHistoryLimit";
 
     /** What a window that has never been arranged gets: the browser open, at a third of the width. */
     public static final boolean DEFAULT_SHOWING = true;
@@ -70,6 +76,55 @@ public final class WindowLayout {
      * "what did I ask to get this?" — has no other reliable answer once the editor has moved on.
      */
     public static final boolean DEFAULT_SHOW_STATEMENT = true;
+
+    /**
+     * Whether a new answer opens as the raw reading rather than the table a client draws. Off: the
+     * drawn reading is what a client of this server would show, and that is the ordinary question. The
+     * raw one answers "what did the server actually send", which is a question you go looking for —
+     * and, once you are looking, you are usually asking it of more than one statement, which is why it
+     * is remembered at all.
+     */
+    public static final boolean DEFAULT_RAW_READING = false;
+
+    /**
+     * A new answer opens as a grid.
+     *
+     * <p>The grid is the shape an answer arrives in, and the one that survives having no entities
+     * behind it. The tree is a question asked ABOUT an answer, so it is opened rather than defaulted
+     * to -- but once opened it stays, because somebody exploring a graph is not doing it once.
+     */
+    public static final boolean DEFAULT_EXPLORER_TREE = false;
+
+    /**
+     * Whether a statement claims a DQL runtime. Off, because this tool has none — see
+     * {@link DqlRunner#DEFAULT_HAS_DQL_RUNTIME}, which is the truth this default states.
+     *
+     * <p>Remembered even though it changes what the SERVER does, which is more than the other
+     * preferences here claim. The case for remembering it is the case for having it: asking the same
+     * statement both ways is a session's work, not a click. The case against is that a mode nobody
+     * remembers choosing would quietly change every later answer — met not by forgetting it but by
+     * saying so on each result it produces.
+     */
+    public static final boolean DEFAULT_DQL_RUNTIME = false;
+
+    /**
+     * Whether the class list is narrowed to what the chosen caller is declared to read. Off, because the
+     * list's own job is to show all 109 and say which is which: a window that opened already filtered
+     * would be hiding most of its subject from somebody who did not ask it to.
+     *
+     * <p>Remembered all the same, because somebody who DID ask is working through one caller's reach and
+     * will ask again for the next statement.
+     */
+    public static final boolean DEFAULT_ONLY_READABLE = false;
+
+    /**
+     * Whether the History panel is showing writes rather than reads. READS, because the two lists are
+     * not equally dangerous: every row carries a button that repeats it with the values it was run
+     * with, and for an update or a delete that is a second execution one click away. Two exclusive
+     * modes rather than a "show everything" tick, so that whatever is on screen is all of one kind and
+     * a mis-click can be the wrong row but never the wrong KIND of row.
+     */
+    public static final boolean DEFAULT_HISTORY_SHOWS_WRITES = false;
 
     /**
      * Whether a repeat lands beside the result it repeats rather than on top of it. Off, because the
@@ -101,6 +156,14 @@ public final class WindowLayout {
      * and short enough that a mistyped value cannot wedge it until somebody kills the process.
      */
     public static final int DEFAULT_TIMEOUT_SECONDS = 30, MIN_TIMEOUT_SECONDS = 5, MAX_TIMEOUT_SECONDS = 300;
+
+    /**
+     * How many executed statements the history keeps.
+     *
+     * <p>The floor is not zero: a limit of zero would be a Clear that happens by itself and cannot be
+     * undone, which is a different feature wearing this one's name.
+     */
+    public static final int DEFAULT_HISTORY_LIMIT = 100, MIN_HISTORY_LIMIT = 10, MAX_HISTORY_LIMIT = 1000;
 
     private final Path file;
 
@@ -173,6 +236,11 @@ public final class WindowLayout {
         return whole(TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS);
     }
 
+    /** How many executed statements the history keeps. */
+    public int statementHistoryLimit() {
+        return whole(HISTORY_LIMIT, DEFAULT_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+    }
+
     /** Writes the editor's point size. Its own moment, like the theme's. */
     public void saveEditorFontSize(int points) {
         put(EDITOR_FONT_SIZE, String.valueOf(
@@ -183,6 +251,12 @@ public final class WindowLayout {
     public void saveStatementTimeoutSeconds(int seconds) {
         put(TIMEOUT_SECONDS, String.valueOf(
             Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, seconds))));
+    }
+
+    /** Writes how many executed statements the history keeps. */
+    public void saveStatementHistoryLimit(int entries) {
+        put(HISTORY_LIMIT, String.valueOf(
+            Math.min(MAX_HISTORY_LIMIT, Math.max(MIN_HISTORY_LIMIT, entries))));
     }
 
     /** One stored whole number, clamped — the same contract {@link #fraction} has for the bars. */
@@ -205,6 +279,36 @@ public final class WindowLayout {
     public boolean showStatement() {
         String value = read().getProperty(SHOW_STATEMENT);
         return value == null ? DEFAULT_SHOW_STATEMENT : Boolean.parseBoolean(value);
+    }
+
+    /** Whether a new answer opens as the raw reading. */
+    public boolean rawReading() {
+        String value = read().getProperty(RAW_READING);
+        return value == null ? DEFAULT_RAW_READING : Boolean.parseBoolean(value);
+    }
+
+    /** Whether a new answer opens as the tree, where it has entities to put in one. */
+    public boolean explorerTree() {
+        String value = read().getProperty(EXPLORER_TREE);
+        return value == null ? DEFAULT_EXPLORER_TREE : Boolean.parseBoolean(value);
+    }
+
+    /** Whether a statement claims a DQL runtime. */
+    public boolean dqlRuntime() {
+        String value = read().getProperty(DQL_RUNTIME);
+        return value == null ? DEFAULT_DQL_RUNTIME : Boolean.parseBoolean(value);
+    }
+
+    /** Whether the class list shows only what the caller is declared to read. */
+    public boolean onlyReadable() {
+        String value = read().getProperty(ONLY_READABLE);
+        return value == null ? DEFAULT_ONLY_READABLE : Boolean.parseBoolean(value);
+    }
+
+    /** Whether the History panel is showing writes rather than reads. */
+    public boolean statementHistoryShowsWrites() {
+        String value = read().getProperty(HISTORY_SHOWS_WRITES);
+        return value == null ? DEFAULT_HISTORY_SHOWS_WRITES : Boolean.parseBoolean(value);
     }
 
     /** Whether a repeat opens a tab of its own. */
@@ -241,6 +345,30 @@ public final class WindowLayout {
     /** Writes whether results show their statement. */
     public void saveShowStatement(boolean showing) {
         put(SHOW_STATEMENT, String.valueOf(showing));
+    }
+
+    /** Writes which reading a new answer opens with. */
+    public void saveRawReading(boolean raw) {
+        put(RAW_READING, String.valueOf(raw));
+    }
+
+    /** Writes whether a new answer opens as the tree. */
+    public void saveExplorerTree(boolean tree) {
+        put(EXPLORER_TREE, String.valueOf(tree));
+    }
+
+    /** Writes whether statements claim a DQL runtime. */
+    public void saveDqlRuntime(boolean runtime) {
+        put(DQL_RUNTIME, String.valueOf(runtime));
+    }
+
+    /** Writes whether the class list is narrowed to the caller's declared reach. */
+    public void saveOnlyReadable(boolean only) {
+        put(ONLY_READABLE, String.valueOf(only));
+    }
+
+    public void saveStatementHistoryShowsWrites(boolean writes) {
+        put(HISTORY_SHOWS_WRITES, String.valueOf(writes));
     }
 
     public void saveRerunOpensNewTab(boolean newTab) {
