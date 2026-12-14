@@ -32,7 +32,10 @@ import io.vertx.ext.web.handler.sockjs.BridgeEvent;
 import io.vertx.ext.web.handler.sockjs.SockJSSocket;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * @author Bruno Salmon
@@ -49,6 +52,23 @@ final class VertxBus implements Bus {
     // are therefore all the server public endpoints exposed to the clients on the network. It is initialized at the
     // server start and then doesn't change anymore, so it's then thread safe.
     private final List<String> networkEndpoints = new ArrayList<>();
+    // The mirror of the list above: the addresses registered as LOCAL consumers, which are the server's own
+    // operations and are NOT meant to be addressable from outside. Kept for the census below. Written at boot
+    // like networkEndpoints, read afterwards, so it needs no synchronisation either.
+    // A Set, unlike networkEndpoints beside it, because this one is SCANNED on every inbound frame and holds
+    // every bus-call endpoint the server registers — 130-odd and growing with each new one, where its neighbour
+    // holds two or three. The common case is the worst case: a frame addressed at busCallService misses every
+    // entry. Same boot-time write, same no-synchronisation argument.
+    private final Set<String> localEndpoints = new LinkedHashSet<>();
+    // Addresses a client has been seen to address directly, so each is reported once rather than per frame.
+    // Bounded by localEndpoints, not by what a caller sends: an address that is not one of ours never enters.
+    //
+    // Concurrent, unlike the two lists above, and that difference is the point: they are filled at boot and
+    // only read afterwards, while this one is WRITTEN from the bridge event handler — which Vert.x calls on
+    // the HTTP server verticle's event loop, of which there can be more than one. A plain ArrayList mutated
+    // from two event loops at once corrupts quietly, and the census would then be the thing that broke the
+    // server it was watching.
+    private final Set<String> reportedInboundLocalEndpoints = ConcurrentHashMap.newKeySet();
     private final ConversationRegistry conversationRegistry = new ConversationRegistry();
 
     VertxBus(EventBus eventBus) {
@@ -133,6 +153,8 @@ final class VertxBus implements Bus {
         if (isIncomingMessage || isOutgoingMessage) {
             JsonObject raw = bridgeEvent.getRawMessage();
             String address = raw == null ? null : raw.getString(JsonBusConstants.ADDRESS);
+            if (isIncomingMessage)
+                censusInboundLocalEndpoint(address);
             if (BridgeAddressPolicy.governs(address)) {
                 boolean verifiedBackoffice = SessionAccessor.isVerifiedBackoffice(webfxSession);
                 if (isIncomingMessage) {
@@ -352,9 +374,38 @@ final class VertxBus implements Bus {
     public <T> Registration register(boolean local, String address, Handler<Message<T>> handler) {
         if (!local)
             networkEndpoints.add(address);
+        else
+            localEndpoints.add(address);
         MessageConsumer<T> consumer = local ? eventBus.localConsumer(address) : eventBus.consumer(address);
         consumer.handler(message -> handler.handle(vertxToWebfxMessage(message, local)));
         return consumer::unregister;
+    }
+
+    /**
+     * Counts, and does not refuse, a client frame addressed straight at one of the server's LOCAL endpoints.
+     *
+     * <p>Such a frame skips {@code listenBusEntryCalls} entirely — measured, not supposed: a frame of
+     * {@code {"type":"send","address":"<a bo endpoint>","body":{}}} reaches the endpoint, and reaches it with
+     * no state at all, which every reader of {@code isClientOrigin()} takes for the server's own work. The
+     * bridge permits every inbound address ({@code PermittedOptions} with an empty match), service endpoints
+     * are local consumers, and a non-network inbound address is "case 3" below, where the state header is
+     * stripped and delivery continues.
+     *
+     * <p><b>Why a census and not a refusal.</b> The one thing the measurement could not tell us is what
+     * legitimate traffic an allowlist would catch, and this is the front door of a live system. So it reports
+     * for a release cycle first, as every other guard in this codebase has, and the refusal lands only once
+     * the log has been read. A quiet log is the evidence that refusing costs nothing.
+     *
+     * <p>Our OWN local endpoints only, which is narrower than "not a network endpoint" and deliberately so:
+     * Vert.x hands out generated reply addresses that clients legitimately send to, and those are neither
+     * network endpoints nor ours. Counting them would drown the signal in exactly the traffic that is fine.
+     */
+    private void censusInboundLocalEndpoint(String address) {
+        // add() is the test as well as the record: two event loops meeting the same new address report once.
+        if (address == null || !localEndpoints.contains(address) || !reportedInboundLocalEndpoints.add(address))
+            return;
+        Console.log("🛡 WOULD REFUSE an inbound frame addressed straight at '" + address + "', a local endpoint:"
+                    + " it skips the bus entry listener and arrives with no state. Reported once per address.");
     }
 
     private static Object webfxToVertxBody(Object body) {
