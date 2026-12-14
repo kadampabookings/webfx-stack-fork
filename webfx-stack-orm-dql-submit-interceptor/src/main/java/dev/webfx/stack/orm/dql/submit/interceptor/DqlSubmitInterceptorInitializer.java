@@ -12,6 +12,7 @@ import dev.webfx.stack.db.datascope.aggregate.AggregateScopeBuilder;
 import dev.webfx.stack.db.datascope.schema.SchemaScope;
 import dev.webfx.stack.db.datascope.schema.SchemaScopeBuilder;
 import dev.webfx.stack.db.datasource.LocalDataSourceService;
+import dev.webfx.stack.db.submit.CallerStateRegistry;
 import dev.webfx.stack.db.submit.ClientSubmitGuard;
 import dev.webfx.stack.db.submit.GeneratedKeyReference;
 import dev.webfx.stack.db.submit.ProtectedEntityWriteRegistry;
@@ -28,6 +29,7 @@ import dev.webfx.stack.orm.expression.terms.*;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * @author Bruno Salmon
@@ -80,8 +82,11 @@ public class DqlSubmitInterceptorInitializer implements ApplicationJob {
         } finally {
             ProtectedEntityWriteRegistry.notifySubmitEnd();
         }
+        // Bound to the caller HERE, on the caller's thread — see the batch path below.
+        Supplier<Future<SubmitResult>> execution = CallerStateRegistry.bindToCurrentCaller(
+            () -> targetProvider.executeSubmit(translateSubmit(argument)));
         return authorization
-            .compose(protectedWrite -> targetProvider.executeSubmit(translateSubmit(argument))
+            .compose(protectedWrite -> execution.get()
                 .onSuccess(ignored -> reportIfProtected(protectedWrite)));
     }
 
@@ -110,8 +115,17 @@ public class DqlSubmitInterceptorInitializer implements ApplicationJob {
         } finally {
             ProtectedEntityWriteRegistry.notifySubmitEnd();
         }
+        // The hand-over to the data source is bound to the caller HERE, on the caller's thread. An
+        // authorization that needs a database lookup (the owner of an updated row) completes later, in
+        // that lookup's callback, where the caller's state is gone — and the data source reads it at
+        // this very call: the transaction preamble, the read-only-session refusal, the audit actor.
+        // Unbound, a batch updating a booking line was run as a front-office transaction with nobody
+        // behind it, while a batch whose authorizations all answered at once was not. See
+        // CallerStateRegistry.
+        Supplier<Future<Batch<SubmitResult>>> execution = CallerStateRegistry.bindToCurrentCaller(
+            () -> targetProvider.executeSubmitBatch(translateBatch(batch)));
         return Future.all(new ArrayList<>(authorizations))
-            .compose(ignored -> targetProvider.executeSubmitBatch(translateBatch(batch))
+            .compose(ignored -> execution.get()
                 .onSuccess(result -> {
                     for (Future<ProtectedWrite> authorization : authorizations)
                         reportIfProtected(authorization.result());
