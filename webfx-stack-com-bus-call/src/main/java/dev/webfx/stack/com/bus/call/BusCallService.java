@@ -52,16 +52,37 @@ public final class BusCallService {
         }
     }
 
+    /**
+     * The SERVER's entry point: every call a remote client makes arrives here, so this is the listener whose
+     * calls are judged by {@link BusEntryGuard} before anything else happens to them.
+     */
     public static Registration listenBusEntryCalls() {
-        return listenBusEntryCalls(DEFAULT_BUS_CALL_SERVICE_ADDRESS);
+        return listenBusEntryCalls(DEFAULT_BUS_CALL_SERVICE_ADDRESS, true);
     }
 
+    /**
+     * A listener on a chosen address, NOT judged by {@link BusEntryGuard}.
+     *
+     * <p>This overload is how a CLIENT receives what the server calls on it — a push client listens on its own
+     * client address, and so does the CLI. Those calls come FROM the server, and a guard written to decide
+     * which of the server's addresses a client may reach would refuse every one of them. The server's own
+     * entry point is the no-argument overload above; a server that listens on a non-default address and wants
+     * the guard passes true to {@link #listenBusEntryCalls(String, boolean)}.
+     */
     public static Registration listenBusEntryCalls(String busCallServiceAddress) {
+        return listenBusEntryCalls(busCallServiceAddress, false);
+    }
+
+    public static Registration listenBusEntryCalls(String busCallServiceAddress, boolean guardEntryCalls) {
         // Registering a java reply handler that expects BusCallArgument objects
         return BusCallService.<BusCallArgument, Object> // specifying BusCallArgument parameterized type for the expected as java class reply
             registerJavaHandlerForRemoteCalls( // helper method that does the job to register the java reply handler
             busCallServiceAddress, // the address that receives the BusCallArgument objects
             (busCallArgument, callerMessage) -> { // great, a BusCallArgument has been received
+                // Asked FIRST, so that a refused call is never registered as pending and the target address is
+                // never reached: a floor under the endpoints, not a second opinion after one has run.
+                if (guardEntryCalls && refusedAtEntry(busCallArgument.getTargetAddress(), busCallArgument.getCallNumber(), callerMessage))
+                    return;
                 // Registering the call as pending, keyed by the caller runId + call number (both communicated by the
                 // client), so the client can ask - through the "is call pending?" endpoint - if that call is still
                 // being processed (ex: a slow database query) before giving up on a reply exceeding its usual timeout.
@@ -120,6 +141,48 @@ public final class BusCallService {
                 });
             }
         );
+    }
+
+    /** Reported once per process: an absence, which a line per call would bury rather than report. */
+    private static boolean unwiredEntryGuardReported;
+
+    /**
+     * Asks {@link BusEntryGuard} about this call, answers the caller when the answer is no, and says whether
+     * the dispatch should stop.
+     * <p>
+     * Three properties, each of which has a mutation in the check suite that must fail without it:
+     * <ul>
+     *   <li>a refused call is answered with a FAILED result, the same envelope every other failure here
+     *       travels in — never a raw throwable, which a JS client reads as a success carrying an object
+     *       (see {@link #asFailedAsyncResult});</li>
+     *   <li>the caller is told {@link BusEntryGuard#REFUSED} and nothing else: not the tier they lacked, not
+     *       whether the address exists;</li>
+     *   <li>a checker that throws REFUSES. Admitting on a failure would make every bug in the policy a way
+     *       through it, and the policy is the thing being trusted.</li>
+     * </ul>
+     */
+    private static <T> boolean refusedAtEntry(String targetAddress, int callNumber, Message<T> callerMessage) {
+        String refusal;
+        try {
+            refusal = BusEntryGuard.refusalReason(targetAddress);
+        } catch (Throwable checkerFailure) {
+            Console.error("[BusCallService] The bus entry checker threw while judging '" + targetAddress
+                + "' — refusing this call rather than admitting it on a failure", checkerFailure);
+            refusal = BusEntryGuard.REFUSED;
+        }
+        if (refusal == null) {
+            if (!BusEntryGuard.isWired() && !unwiredEntryGuardReported) {
+                unwiredEntryGuardReported = true;
+                Console.log("[BusCallService] 🛑 No bus entry checker is registered, so every address this"
+                    + " server serves is reachable by every caller that reaches the bus. That is the correct"
+                    + " behaviour for an application with no entry rules, and a wiring fault for one that has"
+                    + " them — this line is how the difference is visible on a running server.");
+            }
+            return false;
+        }
+        sendJavaReply(new BusCallResult<>(callNumber, asFailedAsyncResult(new IllegalStateException(refusal))),
+                      new DeliveryOptions(), callerMessage);
+        return true;
     }
 
     /**
