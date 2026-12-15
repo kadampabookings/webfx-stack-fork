@@ -72,7 +72,8 @@ public final class SignIn {
             // the challenge named.
             throw new IllegalStateException(
                 "The password was accepted, but this account must present a second factor (" + challenge.methodsText()
-                + ") and this way in cannot answer one. Sign in from a terminal, where a code can be typed.");
+                + ") and this way in cannot answer one. Use one that can: both the terminal and the window"
+                + " complete a login whose challenge offers a code.");
         return accept(session, username, audience, endpoint, timeoutMillis);
     }
 
@@ -93,5 +94,40 @@ public final class SignIn {
         }
         return new SessionCache.Entry(session.token(), username, audience, endpoint.describe(),
                                       System.currentTimeMillis());
+    }
+
+    /**
+     * The two refusals the second-factor step answers with, as the server spells them
+     * ({@code ModalityAuthenticationI18nKeys}). One means "try again", the other means "stop", and telling
+     * them apart by their key is the only way: the sentences beside them are written for a person to read
+     * and are translated, while the key is a wire constant the server's own comment calls fixed.
+     *
+     * <p><b>Here rather than in a front end because there are two of them now.</b> The terminal learned to
+     * answer a code first and the window second, and a rule this easy to get subtly wrong — see below —
+     * cannot live in two copies that drift. The credentials themselves still cannot live here, because they
+     * are Modality's types and this module sits beneath Modality; each front end composes its own request
+     * and asks these two questions of whatever the server says back.
+     */
+    public static final String SECOND_FACTOR_CODE_KEY = "AuthnSecondFactorCodeError";
+    public static final String SECOND_FACTOR_ATTEMPTS_EXCEEDED_KEY = "AuthnSecondFactorAttemptsExceededError";
+
+    /**
+     * Whether a refusal means "that code was wrong, try another".
+     *
+     * <h3>CONTAINS, and the one line of this that has already cost a feature twice</h3>
+     *
+     * <p>The key arrives buried. The server fails with {@code "[AuthnSecondFactorCodeError] That code was
+     * not accepted"}, the bus prepends {@code "Server error: "} to every failure it carries, and each client
+     * wraps that again with what it was doing. An {@code equals} or a {@code startsWith} on the key would
+     * therefore never fire — and it fails silently in the worst direction: every refusal falls through to
+     * "a transport failure", so one mistyped digit ends the login instead of asking again.
+     */
+    public static boolean isWrongSecondFactorCode(String refusal) {
+        return refusal != null && refusal.contains(SECOND_FACTOR_CODE_KEY);
+    }
+
+    /** Whether a refusal means the login is over and the password must be typed again. */
+    public static boolean isSecondFactorAttemptsExhausted(String refusal) {
+        return refusal != null && refusal.contains(SECOND_FACTOR_ATTEMPTS_EXCEEDED_KEY);
     }
 }
