@@ -33,6 +33,16 @@ final class VertxHttpRouterConfigurator {
     // load-balancer readiness signal (e.g. AWS ALB target group health check).
     static volatile boolean serverReady = false;
 
+    // What each route registered here is FOR, carried on the route itself so that HttpRouteSurvey can say it.
+    // The router knows a route's path and methods and nothing about what its handler does; in particular not
+    // whether it answers the request or passes it on, which is the first thing a reader of the table needs.
+    // The first word says which. Routes other modules register carry no role: this module cannot vouch for them.
+    static final String ROLE_PASSES_ON = "passes on: ";
+    static final String ROLE_ANSWERS = "answers: ";
+    static final String ROLE_STATIC_FILE = "answers if the file exists, else passes on: static files";
+    static final String ROLE_SPA_FALLBACK = "answers with the application shell if the request wants a page, else passes on";
+    static final String ROLE_FAILURE_ONLY = "failure handler only: a malformed body is answered 400";
+
     /**
      * Which build is answering — the deploy's {@code APP_BUILD_TIMESTAMP}, read once.
      *
@@ -78,7 +88,7 @@ final class VertxHttpRouterConfigurator {
         Router router = Router.router(vertx);
 
         // Logging web requests
-        router.route().handler(LoggerHandler.create());
+        router.route().putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "request log").handler(LoggerHandler.create());
 
         // Lightweight health/readiness endpoint for load balancers (e.g. AWS ALB target group
         // health checks). Returns 200 only once the HTTP server is fully started and serving the
@@ -88,7 +98,7 @@ final class VertxHttpRouterConfigurator {
         // always takes precedence over the SPA routes (unlike /index.html, which is a static file
         // ready before the app and matched only for text/html requests). See VertxHttpVerticle,
         // which sets serverReady on listen success.
-        router.route(HttpMethod.GET, "/health").handler(routingContext -> {
+        router.route(HttpMethod.GET, "/health").putMetadata(HttpRouteSurvey.ROLE, ROLE_ANSWERS + "readiness").handler(routingContext -> {
             boolean listening = serverReady;
             boolean ready = listening && ApplicationReadiness.areAllGatesReady();
             String status = ready ? "OK"
@@ -101,11 +111,11 @@ final class VertxHttpRouterConfigurator {
         });
 
         // The session store to use
-        router.route().handler(SessionHandler.create(VertxInstance.getSessionStore()));
+        router.route().putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "session").handler(SessionHandler.create(VertxInstance.getSessionStore()));
 
         // Redirect /frontend/* routes to the legacy system KBS2
         // TODO: remove this once KBS2 is decommissioned
-        router.route("/frontend/*").handler(routingContext -> {
+        router.route("/frontend/*").putMetadata(HttpRouteSurvey.ROLE, ROLE_ANSWERS + "redirect to the legacy host").handler(routingContext -> {
             String path = routingContext.request().path();
             String query = routingContext.request().query();
             String redirectUrl = "https://legacy.kadampabookings.org" + path + (query != null ? "?" + query : "");
@@ -125,7 +135,7 @@ final class VertxHttpRouterConfigurator {
             .setConnectTimeout(10000)
             .setIdleTimeout(120));
 
-        router.route("/dev/backend/*").handler(routingContext -> {
+        router.route("/dev/backend/*").putMetadata(HttpRouteSurvey.ROLE, ROLE_ANSWERS + "proxy to the legacy host").handler(routingContext -> {
             var incomingRequest = routingContext.request();
             String path = incomingRequest.path();
             String query = incomingRequest.query();
@@ -170,7 +180,7 @@ final class VertxHttpRouterConfigurator {
         // SPA root page shouldn't be cached (to always return the latest version with the latest GWT compilation).
         // We assume the SPA is hosted under the root / or under any path ending with / or /index.html or any path
         // including /#/ (which is used for UI routing).
-        router.routeWithRegex(".*").handler(routingContext -> {
+        router.routeWithRegex(".*").putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "no-store headers").handler(routingContext -> {
             routingContext.response()
                 .putHeader("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
                 .putHeader("Pragma", "no-cache")
@@ -179,7 +189,7 @@ final class VertxHttpRouterConfigurator {
         });
 
         // GWT perfect caching (xxx.cache.js files will never change again)
-        router.routeWithRegex(".*\\.cache\\.js").handler(routingContext -> {
+        router.routeWithRegex(".*\\.cache\\.js").putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "immutable cache headers").handler(routingContext -> {
             routingContext.response()
                 .putHeader("Cache-Control", "public, max-age=31556926")
                 .putHeader("Pragma", "public")
@@ -193,7 +203,7 @@ final class VertxHttpRouterConfigurator {
         // file names, and index.html (kept no-store by the catch-all .* route above) always points at the
         // latest ones - so the browser reuses cached chunks across refreshes instead of re-downloading them.
         // This overrides the no-store header set by the .* route (putHeader replaces the previous value).
-        router.routeWithRegex(".*/assets/.*").handler(routingContext -> {
+        router.routeWithRegex(".*/assets/.*").putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "immutable cache headers").handler(routingContext -> {
             routingContext.response()
                 .putHeader("Cache-Control", "public, max-age=31556926, immutable")
                 .putHeader("Pragma", "public")
@@ -226,9 +236,9 @@ final class VertxHttpRouterConfigurator {
 
     static void addStaticRoute(String routePattern, String hostnamePattern, String pathToStaticFolder) throws IOException {
         Router router = VertxInstance.getHttpRouter();
-        Route route = router.route(routePattern);
+        Route route = router.route(routePattern).putMetadata(HttpRouteSurvey.ROLE, ROLE_STATIC_FILE);
         if (hostnamePattern != null)
-            route = route.virtualHost(hostnamePattern);
+            route = route.virtualHost(hostnamePattern).putMetadata(HttpRouteSurvey.VIRTUAL_HOST, hostnamePattern);
         Path staticPath = Paths.get(pathToStaticFolder);
         boolean absolute = staticPath.isAbsolute();
         int bangIndex = pathToStaticFolder.indexOf("!/");
@@ -270,9 +280,9 @@ final class VertxHttpRouterConfigurator {
         Path indexPath = Paths.get(finalPathToStaticFolder, "index.html");
         if (Files.exists(indexPath)) {
             String finalIndexPath = indexPath.toAbsolutePath().toString();
-            Route fallbackRoute = router.route(routePattern).last();
+            Route fallbackRoute = router.route(routePattern).last().putMetadata(HttpRouteSurvey.ROLE, ROLE_SPA_FALLBACK);
             if (hostnamePattern != null)
-                fallbackRoute = fallbackRoute.virtualHost(hostnamePattern);
+                fallbackRoute = fallbackRoute.virtualHost(hostnamePattern).putMetadata(HttpRouteSurvey.VIRTUAL_HOST, hostnamePattern);
             fallbackRoute.handler(routingContext -> {
                 if (!wantsThePage(routingContext.request().path(), routingContext.request().getHeader("Accept"))) {
                     routingContext.next();
@@ -400,6 +410,7 @@ final class VertxHttpRouterConfigurator {
     static void addPasskeyEndpointsRoute(String body) {
         VertxInstance.getHttpRouter()
             .route(HttpMethod.GET, "/.well-known/passkey-endpoints")
+            .putMetadata(HttpRouteSurvey.ROLE, ROLE_ANSWERS + "passkey endpoints document")
             .handler(routingContext -> routingContext.response()
                 .putHeader("Content-Type", "application/json")
                 .end(body));
@@ -500,11 +511,11 @@ final class VertxHttpRouterConfigurator {
 
     static void finaliseRouter() {
         Router router = VertxInstance.getHttpRouter();
-        router.route().handler(BodyHandler.create());
+        router.route().putMetadata(HttpRouteSurvey.ROLE, ROLE_PASSES_ON + "body reader").handler(BodyHandler.create());
         // A body that will not decode is the client's doing, not ours: answer 400 and keep it out of the
         // error log. Registered after the BodyHandler so it is in the chain for the routes that read a
         // body; anything else it does not recognise is passed on to the default handler untouched.
-        router.route().failureHandler(routingContext -> {
+        router.route().putMetadata(HttpRouteSurvey.ROLE, ROLE_FAILURE_ONLY).failureHandler(routingContext -> {
             if (isBodyDecoderFailure(routingContext.failure())) {
                 if (!routingContext.response().ended())
                     routingContext.response().setStatusCode(400).end();

@@ -22,6 +22,9 @@ public final class BusCallServerJob implements ApplicationJob {
         // Also registering the "is call pending?" endpoint, which allows clients to check if one of their calls is
         // still being processed (ex: a slow database query) before giving up on a reply exceeding their usual timeout
         registrations.add(BusCallService.registerIsCallPendingEndpoint());
+        // And the entry guard's probe: what the guard would decide for the calling caller on each declared
+        // address, without calling any of them. It answers whether or not a checker is wired.
+        registrations.add(BusCallService.registerEntryGuardProbeEndpoint());
     }
 
     @Override

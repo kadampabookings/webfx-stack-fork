@@ -56,14 +56,32 @@ public final class CallerSession {
      */
     private final String restoredToken;
 
+    /**
+     * The challenge the password step came back with instead of a session, or null when it signed in.
+     *
+     * <p>A password login that owes a second factor mints NOTHING: the server holds the proven login
+     * against this run's id and answers with the marker, so there is no token to read and the audience
+     * confirmation would refuse the run with "the token does not say which audience it was minted for" — a
+     * sentence about a server that did exactly what it should. Keeping the reply is what lets a front end
+     * tell "this account owes a factor" from "this login failed", which are the two things that sentence
+     * used to be said about.
+     */
+    private final SecondFactorChallenge secondFactorChallenge;
+
     private CallerSession(String username, Audience requestedAudience) {
-        this(username, requestedAudience, null);
+        this(username, requestedAudience, null, null);
     }
 
     private CallerSession(String username, Audience requestedAudience, String restoredToken) {
+        this(username, requestedAudience, restoredToken, null);
+    }
+
+    private CallerSession(String username, Audience requestedAudience, String restoredToken,
+                          SecondFactorChallenge secondFactorChallenge) {
         this.restoredToken = restoredToken;
         this.username = username;
         this.requestedAudience = requestedAudience;
+        this.secondFactorChallenge = secondFactorChallenge;
     }
 
     public String username() {
@@ -80,6 +98,19 @@ public final class CallerSession {
         return live != null ? live : restoredToken;
     }
 
+    /**
+     * The second factor this login still owes, or null when it owes none.
+     *
+     * <p>Non-null means NOTHING WAS MINTED: there is no token, {@link #confirmAudience()} will refuse, and
+     * the login is finished by sending the factor's own credentials on this same run — the held entry is
+     * keyed by the run id, so it must be the same process and the same connection that answers. Those
+     * credentials are the application's types, not this module's; {@link #callWithAudience} is how they are
+     * sent.
+     */
+    public SecondFactorChallenge secondFactorChallenge() {
+        return secondFactorChallenge;
+    }
+
     /** The caller the client session believes it is — a principal object, whose {@code toString} is safe. */
     public Object userId() {
         return ClientSideStateSession.getInstance().getUserId();
@@ -91,6 +122,15 @@ public final class CallerSession {
      * <p>The password is taken as a {@code char[]} and cleared by the caller: a {@code String} would sit in the
      * heap until a garbage collection that may not come before a crash dump does. It is wrapped in the
      * credentials record for exactly as long as the call takes.
+     *
+     * <h3>A right password does not always sign anybody in</h3>
+     *
+     * <p>Under a back-office second-factor policy, an account holding a confirmed factor gets the pending
+     * marker instead of a session: the password was right, the login is held server-side against this run's
+     * id, and nothing was minted or pushed. That reply used to be dropped on the floor here, so the run went
+     * on to confirm an audience on a token that did not exist and refused with a sentence about the server.
+     * It is now read into the returned session ({@link #secondFactorChallenge()}), where a front end that can
+     * answer a factor finds it and one that cannot has something true to say.
      */
     public static CallerSession signIn(String username, char[] password, Audience audience, long timeoutMillis) {
         Object state = outgoingState(audience);
@@ -99,8 +139,9 @@ public final class CallerSession {
             AuthenticationServiceBusAddress.AUTHENTICATE_METHOD_ADDRESS,
             new AuthenticateWithUsernamePasswordCredentials(username, new String(password)),
             options);
-        ClientRuntime.await(call, timeoutMillis, "Signing in as " + username);
-        return new CallerSession(username, audience);
+        Object reply = ClientRuntime.await(call, timeoutMillis, "Signing in as " + username);
+        // Parsed, never trusted: null means "this reply is not a challenge", which is every ordinary login.
+        return new CallerSession(username, audience, null, SecondFactorChallenge.parse(reply));
     }
 
     /**
