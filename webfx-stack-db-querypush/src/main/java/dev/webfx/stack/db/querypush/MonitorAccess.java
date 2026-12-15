@@ -61,6 +61,18 @@ public final class MonitorAccess {
          * @param work      what to do once allowed; it must NOT be started otherwise
          */
         <T> Future<T> when(String operation, Supplier<Future<T>> work);
+
+        /**
+         * The same question for an address that only READS and changes nothing, in this process or anywhere
+         * else — see {@link MonitorAccess#whenReadOnly}.
+         *
+         * <p><b>The default is {@link #when}</b>, the strict answer: a guard that says nothing about reads
+         * treats them as it treats everything, so no application gets a wider door by not having thought
+         * about it. An application widens it by overriding this, deliberately.
+         */
+        default <T> Future<T> whenReadOnly(String operation, Supplier<Future<T>> work) {
+            return when(operation, work);
+        }
     }
 
     private static Guard guard;
@@ -89,5 +101,29 @@ public final class MonitorAccess {
         if (current == null)
             return Future.failedFuture(REFUSAL);
         return current.when(operation, work);
+    }
+
+    /**
+     * Runs {@code work} if the caller may READ what the server knows about itself. MUST be called on the
+     * caller's thread.
+     *
+     * <h3>Why a second way in</h3>
+     *
+     * <p>{@link #when} is asked by addresses that cancel statements, arm an analyze or reset counters, and a
+     * guard is right to refuse those to a session that is read-only by construction. An address that reads a
+     * table already in memory and changes nothing has no such reason, and some of its real callers are
+     * exactly those sessions: a command-line tool signs in on a read-only one. So the guard is asked a
+     * different question here, and may answer it differently.
+     *
+     * <p><b>It is for an address that changes NOTHING</b> — not the database, not a counter, not anything
+     * armed for later. One that mutates must go through {@link #when}; putting it here to reach a caller
+     * {@code when} refuses would be the hole this class was written to close. Fails closed exactly as
+     * {@code when} does: no guard, no answer.
+     */
+    public static <T> Future<T> whenReadOnly(String operation, Supplier<Future<T>> work) {
+        Guard current = guard;
+        if (current == null)
+            return Future.failedFuture(REFUSAL);
+        return current.whenReadOnly(operation, work);
     }
 }

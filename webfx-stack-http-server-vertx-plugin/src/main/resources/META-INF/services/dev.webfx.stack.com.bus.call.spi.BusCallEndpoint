@@ -1,0 +1,2 @@
+dev.webfx.stack.http.server.vertx.ListHttpRoutesEndpoint
+dev.webfx.stack.http.server.vertx.ProbeHttpRouteEndpoint

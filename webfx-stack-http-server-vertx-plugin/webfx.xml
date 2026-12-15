@@ -18,6 +18,8 @@
 -->
         <provider interface="dev.webfx.platform.boot.spi.ApplicationModuleBooter">dev.webfx.stack.http.server.vertx.VertxHttpModuleBooter</provider>
         <provider interface="dev.webfx.platform.boot.spi.ApplicationJob">dev.webfx.stack.http.server.vertx.VertxHttpStarterJob</provider>
+        <provider interface="dev.webfx.stack.com.bus.call.spi.BusCallEndpoint">dev.webfx.stack.http.server.vertx.ListHttpRoutesEndpoint</provider>
+        <provider interface="dev.webfx.stack.com.bus.call.spi.BusCallEndpoint">dev.webfx.stack.http.server.vertx.ProbeHttpRouteEndpoint</provider>
     </providers>
 
 </project>
