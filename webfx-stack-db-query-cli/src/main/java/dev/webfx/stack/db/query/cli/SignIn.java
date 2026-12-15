@@ -47,9 +47,18 @@ public final class SignIn {
     /**
      * Signs in with a password, or with a verification code, and gives back what may be cached.
      *
+     * <p><b>For a front end that cannot answer a second factor.</b> When the password was right and the
+     * account owes a factor, nothing was minted and this refuses with that as the reason — rather than with
+     * the audience confirmation's "the token does not say which audience it was minted for", which is what a
+     * missing token produces and which blames the server for doing the right thing. A front end that CAN
+     * answer one signs in through {@link CallerSession#signIn}, reads
+     * {@link CallerSession#secondFactorChallenge()}, sends the factor's own credentials on the same run, and
+     * ends here at {@link #accept} like everything else.
+     *
      * @param secret           the password or the code; the CALLER owns it and should clear it afterwards,
      *                         because only the caller knows when it is finished with
      * @param verificationCode whether {@code secret} is a mailed code rather than a password
+     * @throws IllegalStateException when the account owes a second factor this front end cannot answer
      */
     public static SessionCache.Entry withPassword(String username, char[] secret, boolean verificationCode,
                                                   Audience audience, ServerEndpoint endpoint,
@@ -57,6 +66,13 @@ public final class SignIn {
         CallerSession session = verificationCode
             ? CallerSession.signInWithVerificationCode(username, secret, audience, timeoutMillis)
             : CallerSession.signIn(username, secret, audience, timeoutMillis);
+        SecondFactorChallenge challenge = session.secondFactorChallenge();
+        if (challenge != null)
+            // Nothing to sign out: no session was minted. The held login expires on its own, in the minutes
+            // the challenge named.
+            throw new IllegalStateException(
+                "The password was accepted, but this account must present a second factor (" + challenge.methodsText()
+                + ") and this way in cannot answer one. Sign in from a terminal, where a code can be typed.");
         return accept(session, username, audience, endpoint, timeoutMillis);
     }
 
