@@ -1,5 +1,8 @@
 package dev.webfx.stack.com.bus.call;
 
+import dev.webfx.platform.ast.AST;
+import dev.webfx.platform.ast.AstArray;
+import dev.webfx.platform.ast.AstObject;
 import dev.webfx.platform.console.Console;
 import dev.webfx.platform.util.function.Callable;
 import dev.webfx.platform.async.AsyncFunction;
@@ -200,6 +203,71 @@ public final class BusCallService {
         });
     }
 
+
+    public static final String ENTRY_GUARD_PROBE_ADDRESS = "service/buscall/probeEntryGuard";
+
+    /** What the entry guard's probe says about itself in every reply, so no client has to remember it. */
+    static final String ENTRY_GUARD_PROBE_SCOPE =
+        "What the bus entry listener would decide for this caller, per declared address. It is not an"
+        + " authorization: each endpoint still applies its own checks to the call's argument, and a frame"
+        + " addressed directly at an endpoint does not pass the entry listener at all.";
+
+    /**
+     * Method for the server to register the entry guard's probe: what {@link BusEntryGuard} would decide for the
+     * CALLING caller on every address its checker knows, without dispatching to any of them. It takes no
+     * argument (whatever is sent is ignored), so there is no caller-chosen input to validate and no way to ask
+     * about anybody else. The reply is an untagged AST object: it needs no codec of the application's on
+     * either side.
+     *
+     * <p>The decisions are the checker's ({@link BusEntryGuard.Checker#describeForCaller}); this adds the two
+     * things only this module knows — whether a checker is wired at all, and, for a caller the checker allows it
+     * to, what this process actually registered ({@link BusCallModuleBooter#getRegisteredEndpoints}), so that
+     * "declared but not registered" can be seen. The two addresses registered through the address overload have
+     * no endpoint class and are not in that list; they are named beside it rather than left looking unserved.
+     *
+     * <p>Synchronous on purpose, through a synchronous overload: the handler runs inside the caller's state
+     * (javaHandlerToJsonMessageHandler), and the checker reads the caller from the thread.
+     */
+    public static Registration registerEntryGuardProbeEndpoint() {
+        // The Function overload, ignoring its argument. NOT the Callable one, which reads better and replies with
+        // null delivery options, which VertxBus dereferences: the call ran, logged, and never answered.
+        return registerBusCallEndpoint(ENTRY_GUARD_PROBE_ADDRESS, (Function<Object, Object>) ignoredArgument -> describeEntryGuardForCaller());
+    }
+
+    /** The probe's reply for whoever is on the thread. Public for the check suite; nothing else calls it. */
+    public static AstObject describeEntryGuardForCaller() {
+        java.util.Map<String, Object> description = BusEntryGuard.describeForCaller(); // FIRST: it reads the caller
+        AstObject reply = AST.createObject();
+        reply.set("scope", ENTRY_GUARD_PROBE_SCOPE);
+        reply.set("guardWired", (Boolean) BusEntryGuard.isWired());
+        if (description == null)
+            return reply;
+        boolean maySeeRegistered = Boolean.TRUE.equals(description.get(BusEntryGuard.MAY_SEE_REGISTERED_KEY));
+        for (java.util.Map.Entry<String, Object> e : description.entrySet())
+            if (!BusEntryGuard.MAY_SEE_REGISTERED_KEY.equals(e.getKey()))
+                reply.set(e.getKey(), toAst(e.getValue()));
+        if (maySeeRegistered) {
+            reply.set("registered", toAst(BusCallModuleBooter.getRegisteredEndpoints()));
+            reply.set("registeredByOverload", toAst(java.util.Arrays.asList(IS_CALL_PENDING_ADDRESS, ENTRY_GUARD_PROBE_ADDRESS)));
+        }
+        return reply;
+    }
+
+    private static Object toAst(Object value) {
+        if (value instanceof java.util.Map) {
+            AstObject object = AST.createObject();
+            for (java.util.Map.Entry<?, ?> e : ((java.util.Map<?, ?>) value).entrySet())
+                object.set(String.valueOf(e.getKey()), toAst(e.getValue()));
+            return object;
+        }
+        if (value instanceof java.util.Collection) {
+            AstArray array = AST.createArray();
+            for (Object element : (java.util.Collection<?>) value)
+                array.push(toAst(element));
+            return array;
+        }
+        return value; // strings, booleans and numbers go through as they are
+    }
 
     /*********************************************************************************
      * Private implementing methods of the "java layer" on top of the JSON event bus *

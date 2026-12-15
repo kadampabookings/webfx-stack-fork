@@ -58,6 +58,19 @@ public final class BusEntryGuard {
          * are readable from it. It should be cheap and must not block: every client call passes through it.
          */
         String refusalReason(String targetAddress);
+
+        /**
+         * What this checker would decide for the CALLING caller on every address it knows, for the probe endpoint
+         * {@code BusCallService} registers on a server — or null from a checker that has nothing to say, which is
+         * what a lambda gets.
+         *
+         * <p>Plain maps, lists, strings and booleans, so that this module still needs to know nothing about what
+         * a caller or an audience is. No parameter, deliberately: the caller is whoever is on the thread, and an
+         * implementation must read that before anything else it does.
+         */
+        default java.util.Map<String, Object> describeForCaller() {
+            return null;
+        }
     }
 
     private static Checker checker;
@@ -74,6 +87,18 @@ public final class BusEntryGuard {
     }
 
     /** Whether an application has registered an answer. False means every call is admitted here. */
+    /**
+     * The one key of {@link Checker#describeForCaller} this side reads: whether the caller may also be told
+     * what the process registered. The endpoint removes it before replying.
+     */
+    public static final String MAY_SEE_REGISTERED_KEY = "$maySeeRegistered";
+
+    /** The registered checker's description for the calling caller; null with no checker, or one that gives none. */
+    public static java.util.Map<String, Object> describeForCaller() {
+        Checker c = checker;
+        return c == null ? null : c.describeForCaller();
+    }
+
     public static boolean isWired() {
         return checker != null;
     }
