@@ -79,7 +79,10 @@ public final class DqlSubmitRunner {
         return SubmitArgument.builder()
             .setDataSourceId(dataSourceId)
             .setLanguage(DQL)
-            .setStatement(statement)
+            // Blanked for the reason given on DqlRunner.argumentFor: the server logs what it is sent, and a
+            // comment carries prose. It matters more on this path than on that one, because a write is the
+            // statement an operator is most likely to have written a note above explaining.
+            .setStatement(DqlComments.blank(statement))
             .setParameters(parameters == null ? new Object[0] : parameters)
             .build();
     }

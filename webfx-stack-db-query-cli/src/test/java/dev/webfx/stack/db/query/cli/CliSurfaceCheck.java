@@ -85,6 +85,29 @@ public class CliSurfaceCheck {
         check("a non-positive limit is refused", refuses(() -> DqlRunner.paged("select id from X", 0, 0)));
         check("a negative offset is refused", refuses(() -> DqlRunner.paged("select id from X", 10, -1)));
 
+        // A comment is not a clause, and a clause must not land inside one. Both of these were true of this
+        // class before "--" became a comment in December 2026: the clause was appended after a trailing
+        // comment, where the server would read it as part of the comment and return every row, and a word
+        // written inside a comment was read as a clause the statement already had. "//" could reach both;
+        // "--" makes a note much likelier to be written at all, which is what brought them to light.
+        check("a trailing comment does not swallow the appended clause",
+              "select id from Conversation limit 10".equals(
+                  DqlRunner.paged("select id from Conversation -- the ones we are chasing", 10, 0)));
+        check("nor does an older // one",
+              "select id from Conversation limit 10".equals(
+                  DqlRunner.paged("select id from Conversation // the ones we are chasing", 10, 0)));
+        check("the word 'limit' inside a comment is not a limit clause",
+              "select id from Conversation limit 10".equals(
+                  DqlRunner.paged("select id from Conversation -- no limit on this one", 10, 0)));
+        check("and the real clause is still found, so the refusal is not what was weakened",
+              refuses(() -> DqlRunner.paged("select id from Conversation limit 5 -- a note", 100, 0)));
+        check("a comment that names a clause is not one",
+              DqlRunner.existingPagingClause("select id from X -- mind the offset") == null);
+        check("while the clause itself is still named",
+              "limit".equals(DqlRunner.existingPagingClause("select id from X limit 5 offset 5")));
+        check("and an offset alone is named as the offset it is",
+              "offset".equals(DqlRunner.existingPagingClause("select id from X offset 5")));
+
         section("A count is a count, and a row count is not");
         check("a one-by-one numeric result reads as its number",
               249 == new DqlResult(new QueryResult(1, 1, new Object[] {249L}, new String[] {"n"})).count());

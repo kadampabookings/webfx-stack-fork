@@ -41,15 +41,25 @@ import java.util.List;
  * it puts that text in an aggregated log that no anonymiser reaches, to no purpose, since the server
  * discards the comment the moment it has logged it.
  *
- * <h3>What strips, and what does not</h3>
+ * <h3>Where the stripping happens</h3>
  *
- * <p><b>The window strips; the terminal does not.</b> {@code KbsCliUiApplication} blanks before every
- * send, and {@code StatementShape} and {@code WriteBatch} read blanked text — but {@code KbsCli} hands
- * {@code DqlRunner.run} the statement exactly as it was typed, so a comment written at a terminal
- * prompt does reach the server and its query log. That gap is older than {@code --}: it has always been
- * true of {@code //}. It is recorded here rather than left implied, because the section above explains
- * the stripping as though it were universal, and because admitting {@code --} makes notes easier to
- * write and so makes the gap easier to walk into.
+ * <p><b>At the send, for every door.</b> {@link DqlRunner#argumentFor} and
+ * {@link DqlSubmitRunner#argumentFor} blank what they are given, so a statement reaches the server
+ * stripped however it was typed — at a terminal prompt, in the window's editor, or in a batched write.
+ * The window blanks earlier as well, because it shows and records what it will send; that earlier pass
+ * is not what protects the log, and blanking is idempotent, so the two cost nothing together.
+ *
+ * <p>It was not always both. Until December 2026 only the window blanked, and {@code KbsCli} handed the
+ * runner the text exactly as typed, so the same note reached the query log or did not depending only on
+ * which door it came through. The gap was older than {@code --} — it had always been true of
+ * {@code //} — and admitting {@code --} is what made it worth closing: a comment syntax an operator
+ * already uses in psql is one they will actually write.
+ *
+ * <p><b>Blanking before paging, not after.</b> {@link DqlRunner#paged} blanks before it appends, which
+ * is a correctness matter rather than a privacy one. {@code "select 1 -- a note"} with a limit appended
+ * is {@code "select 1 -- a note limit 10"}: the clause lands inside the comment, the server reads no
+ * limit at all, and every row comes back. Blanking at the send alone would not have saved it — it would
+ * have blanked the appended clause too.
  *
  * <h3>Blanked, never deleted</h3>
  *
