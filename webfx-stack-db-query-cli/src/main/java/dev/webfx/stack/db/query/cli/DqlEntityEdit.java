@@ -16,6 +16,11 @@ import dev.webfx.stack.orm.expression.terms.Select;
 import dev.webfx.extras.type.PrimType;
 import dev.webfx.extras.type.Type;
 
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -420,10 +425,51 @@ public final class DqlEntityEdit {
                 catch (NumberFormatException e) {
                     throw new IllegalArgumentException(quoted(text) + " is not a number");
                 }
+            // DATES AND TIMES THAT CARRY NO ZONE, read as ISO-8601 and nothing else. These were refused
+            // along with INSTANT until December 2026, on the grounds that typing one means deciding a
+            // format and a zone and that guessing either is how a date lands a day out without anybody
+            // seeing. That is true of an instant and of nothing else here: a LOCAL_DATE is a date on a
+            // calendar with no zone to guess, and java.time's own parser takes the one spelling and
+            // throws on everything else, so there is no format to decide either. The grid already draws
+            // them this way, so what is typed is what was read.
+            case LOCAL_DATE:
+                return parsed(text, "a date", "2026-12-25", LocalDate::parse);
+            case LOCAL_TIME:
+                return parsed(text, "a time", "14:30", LocalTime::parse);
+            case LOCAL_DATE_TIME:
+                // A space where ISO puts a T. Two spellings, both unambiguous, and the second is the one
+                // people type - admitting it is not the guessing the paragraph above refuses, which is
+                // about deciding BETWEEN readings of the same text.
+                return parsed(text.replace(' ', 'T'), "a date and a time", "2026-12-25T14:30", LocalDateTime::parse);
+            case YEAR_MONTH:
+                return parsed(text, "a month", "2026-12", YearMonth::parse);
+            case INSTANT:
+                // The one that genuinely cannot be typed. An instant is a moment on the timeline, so a
+                // date and a time do not name one until a zone says which midnight was meant - and a
+                // tool that picked a zone here would be writing a value an hour or a day from what the
+                // reader meant, with nothing on screen to show it had chosen.
+                throw new IllegalArgumentException(
+                    "an instant is a moment on the timeline, not a reading on a calendar: naming one"
+                    + " needs a time zone, which this tool will not choose for you");
             default:
-                // Dates and times are left alone deliberately: this tool would have to decide a format
-                // and a zone, and guessing either is how a date lands a day out without anybody seeing.
                 throw new IllegalArgumentException("this tool cannot type a " + prim + " value");
+        }
+    }
+
+    /**
+     * {@code text} read by {@code parser}, or a refusal that shows the shape it wanted.
+     *
+     * <p>The example is in the message because "is not a date" leaves a reader guessing which of the
+     * several ways they might write one this tool takes, and the answer - ISO-8601 - is not the one a
+     * British reader writes by hand.
+     */
+    private static Object parsed(String text, String what, String example,
+                                 java.util.function.Function<String, Object> parser) {
+        try {
+            return parser.apply(text);
+        } catch (DateTimeException notThatShape) {
+            throw new IllegalArgumentException(
+                quoted(text) + " is not " + what + " this can read: write it as " + example);
         }
     }
 
