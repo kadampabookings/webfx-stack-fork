@@ -78,7 +78,7 @@ public final class DqlEntityTable {
     public record Value(String text, Kind kind, Value[] parts, String path) {
 
         /** What a cell held. */
-        public enum Kind { IDENTITY, NUMBER, BOOLEAN, GROUP, OTHER }
+        public enum Kind { IDENTITY, NUMBER, BOOLEAN, DATE, GROUP, OTHER }
 
         /** Between a group's members. The separator the explorer already puts between a field and
          *  what it reaches, so the grid and the graph punctuate alike. */
@@ -107,6 +107,10 @@ public final class DqlEntityTable {
          * take a kind from, so it stays OTHER and empty. Drawing it as an unticked box would state
          * something the row never said.
          */
+        public boolean isDate() {
+            return kind == Kind.DATE;
+        }
+
         public boolean isBoolean() {
             return kind == Kind.BOOLEAN;
         }
@@ -145,6 +149,17 @@ public final class DqlEntityTable {
                 return new Value(String.valueOf(value), Kind.NUMBER, null, path);
             if (value instanceof Boolean)
                 return new Value(String.valueOf(value), Kind.BOOLEAN, null, path);
+            // BY THE VALUE'S OWN CLASS, like every line above it - and that was worth measuring rather
+            // than assuming, because Entity.getLocalDateFieldValue runs what a row holds through
+            // Times.toLocalDate, which reads as though a date column might arrive here as text. It does
+            // not: the mapper converts to the field's declared type on the way in, so a result holding
+            // the STRING "2026-12-25" for a date column gives an entity holding a LocalDate. Measured on
+            // a fixture that stores it as text (DateCellCheck). An earlier version of this line asked the
+            // field's declared type as well; removing it changed no check, which is the definition of a
+            // guard that is not there. A value that somehow arrives unconverted falls back to the text
+            // box, which takes the same ISO spelling anyway.
+            if (value instanceof java.time.LocalDate)
+                return new Value(String.valueOf(value), Kind.DATE, null, path);
             if (value instanceof Object[] array) {
                 Expression<?>[] members = membersOf(field);
                 String inside = groupPrefix(field, prefix);

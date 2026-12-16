@@ -233,6 +233,27 @@ public class ClientPathCheck {
               named.getParameterNames() != null && named.getParameterNames().length == 1);
         check("in the same order as the values, which is the contract QueryArgument states",
               "event".equals(named.getParameterNames()[0]));
+
+        // The server logs the statement it is handed. A comment is the one part of a statement written in
+        // prose rather than in DQL, so it is where a member's name turns up - and the terminal used to hand
+        // the text over exactly as typed, while the window blanked first. Same door now for both. Blanking,
+        // not deletion: the length and the line breaks survive, so a position the server reports still
+        // points at the right character.
+        String noted = "-- why: chasing the booking for Alder\nselect id from Document where id=$1";
+        QueryArgument withNote = runner.argumentFor(noted, new Object[] {1});
+        check("a comment does not travel to the server's log",
+              !withNote.getStatement().contains("Alder") && !withNote.getStatement().contains("why"));
+        check("what is left still says what it asks",
+              withNote.getStatement().contains("select id from Document where id=$1"));
+        check("and keeps its line break, so a reported position still lands",
+              withNote.getStatement().indexOf('\n') == noted.indexOf('\n')
+              && withNote.getStatement().length() == noted.length());
+        check("blanking twice changes nothing, so the window blanking first costs nothing",
+              withNote.getStatement().equals(
+                  runner.argumentFor(withNote.getStatement(), new Object[] {1}).getStatement()));
+        check("a statement with no comment is handed over untouched",
+              "select id from Document".equals(
+                  runner.argumentFor("select id from Document", new Object[0]).getStatement()));
         check("a named argument the runner built still passes the floor",
               ClientPath.refusalFor(named) == null);
         check("the runner asks for column metadata, without which every column prints as col0",
@@ -276,6 +297,13 @@ public class ClientPathCheck {
         check("nothing at all is refused", DqlSubmitRunner.refusalFor(null) != null);
         check("a blank statement is refused",
               DqlSubmitRunner.refusalFor(writer.argumentFor("  ", new Object[0])) != null);
+        // The read path's reason, and it weighs more here: a write is the statement an operator is likeliest
+        // to have written a note above, explaining who asked for it.
+        check("a comment on a WRITE does not travel either",
+              !writer.argumentFor("update Document set confirmed=true where id in (1) -- Alder rang",
+                                  new Object[0]).getStatement().contains("Alder"));
+        check("and a write that is nothing but a comment is refused as such",
+              DqlSubmitRunner.refusalFor(writer.argumentFor("-- just thinking", new Object[0])) != null);
         // SubmitArgument carries no parameter names -- QueryArgument does and this one does not -- so a
         // write written with :name cannot bind anything. Said here rather than at the far end, where it
         // arrives as a bind-count mismatch.

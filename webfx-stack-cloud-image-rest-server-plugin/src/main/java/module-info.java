@@ -8,8 +8,6 @@ module webfx.stack.cloud.image.rest.server.plugin {
     requires webfx.platform.async;
     requires webfx.platform.boot;
     requires webfx.platform.conf;
-    requires webfx.platform.file.jre;
-    requires webfx.platform.util;
     requires webfx.platform.util.http;
     requires webfx.platform.util.vertx;
     requires webfx.stack.cloud.image;

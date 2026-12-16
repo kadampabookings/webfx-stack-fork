@@ -240,6 +240,22 @@ public final class DqlEntityTree {
             return value instanceof Boolean;
         }
 
+        /**
+         * Whether this line holds a date on a calendar - no time of day, and no zone.
+         *
+         * <p>The same question {@link DqlEntityTable.Value#isDate} answers for a cell, so the graph and
+         * the grid open the same editor on the same field: editing a date in one view and in the other
+         * should not be two different acts.
+         *
+         * <p>Asked of the value, as {@link #isBoolean} is. A date column reaches a row through the
+         * mapper, which converts it to the field's declared type - so this is a LocalDate even when the
+         * server sent text. Measured, not assumed; DateCellCheck holds the fixture that stores it as
+         * text. A null is not a date, for the reason given above: there is nothing here to be asked.
+         */
+        public boolean isDate() {
+            return value instanceof java.time.LocalDate;
+        }
+
         /** Whether this line's value is an empty answer rather than a value somebody stored. */
         public boolean empty() {
             return opensOnto == null && value == null;

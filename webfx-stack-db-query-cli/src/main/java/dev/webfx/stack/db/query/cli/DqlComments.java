@@ -7,13 +7,29 @@ import java.util.List;
  * Where the comments are in a piece of DQL, so the editor can colour them and the client can keep them
  * off the wire.
  *
- * <h3>DQL's comments are Java's, not SQL's</h3>
+ * <h3>DQL's comments are Java's, plus SQL's where it cannot be arithmetic</h3>
  *
- * <p>{@code //} to end of line and {@code /* *}{@code /} around anything, both already ignored by
- * {@code ExpressionLexer} — the macros are declared in its {@code .flex} and line 160 throws them away.
- * <b>{@code --} is NOT one of them</b>, which is worth stating because every SQL tool in the world says
- * it is: in DQL it lexes as two minus signs, so {@code -- a note} becomes {@code minus minus a note} and
- * the parser refuses the line it is attached to. Measured rather than read off the grammar.
+ * <p>{@code //} to end of line and {@code /* *}{@code /} around anything, both ignored by
+ * {@code ExpressionLexer} — the macros are declared in its {@code .flex}.
+ *
+ * <p>{@code --} joined them in December 2026, <b>but only with clear space in front of it and a space
+ * or a line break after</b>. It cannot simply be claimed, because in DQL it is also two minus signs:
+ * {@code 1--2} parses, and means 3. PostgreSQL resolves that collision by letting the comment always
+ * win, which makes {@code price--discount} silently become {@code price} and takes the rest of the
+ * select list with it — measured, and no error either time. An expression language that prices
+ * bookings must not do that quietly, so {@code a--b} and {@code a --b} keep their arithmetic here and
+ * only {@code -- note} and {@code x -- note} are comments. {@code --count} stays two minus signs, so
+ * the terminal's option-shaped words still fail loudly instead of vanishing.
+ *
+ * <p>The audit that preceded it: zero occurrences in the domain model snapshot, zero in ~9,350 stored
+ * expressions on staging ({@code filter}'s seven clause columns, {@code option.visible_condition},
+ * {@code letter.document_condition}, {@code bracket_pattern}, {@code authorization_rule.rule}), and
+ * none among the DQL-shaped string literals in the source. The restriction is what makes the gap that
+ * audit could not cover — production rows staging has never seen — unable to matter.
+ *
+ * <p><b>This scanner and the {@code .flex} must agree.</b> One decides what is blanked before sending,
+ * the other what is parsed; a comment only one of them sees is either a note in the server's query log
+ * or a statement that means two different things in two places.
  *
  * <h3>Why the client strips what the server would ignore anyway</h3>
  *
@@ -24,6 +40,26 @@ import java.util.List;
  * looking at member records — "checking the Smith booking" is exactly the note people make — and sending
  * it puts that text in an aggregated log that no anonymiser reaches, to no purpose, since the server
  * discards the comment the moment it has logged it.
+ *
+ * <h3>Where the stripping happens</h3>
+ *
+ * <p><b>At the send, for every door.</b> {@link DqlRunner#argumentFor} and
+ * {@link DqlSubmitRunner#argumentFor} blank what they are given, so a statement reaches the server
+ * stripped however it was typed — at a terminal prompt, in the window's editor, or in a batched write.
+ * The window blanks earlier as well, because it shows and records what it will send; that earlier pass
+ * is not what protects the log, and blanking is idempotent, so the two cost nothing together.
+ *
+ * <p>It was not always both. Until December 2026 only the window blanked, and {@code KbsCli} handed the
+ * runner the text exactly as typed, so the same note reached the query log or did not depending only on
+ * which door it came through. The gap was older than {@code --} — it had always been true of
+ * {@code //} — and admitting {@code --} is what made it worth closing: a comment syntax an operator
+ * already uses in psql is one they will actually write.
+ *
+ * <p><b>Blanking before paging, not after.</b> {@link DqlRunner#paged} blanks before it appends, which
+ * is a correctness matter rather than a privacy one. {@code "select 1 -- a note"} with a limit appended
+ * is {@code "select 1 -- a note limit 10"}: the clause lands inside the comment, the server reads no
+ * limit at all, and every row comes back. Blanking at the send alone would not have saved it — it would
+ * have blanked the appended clause too.
  *
  * <h3>Blanked, never deleted</h3>
  *
@@ -106,6 +142,22 @@ public final class DqlComments {
                 index = endOfLiteral(text, index, c);
                 continue;
             }
+            // SQL'S COMMENT, on exactly the terms the lexer admits it -- see ExpressionLexer.flex's
+            // DashComment. Both ends have to be checked because "--" is also two minus signs: "a--b"
+            // and "a --b" are arithmetic and must stay that way, so a comment needs clear space before
+            // the marker and a space or a line break after it. These two must not drift apart: this
+            // scanner decides what is BLANKED before sending, and the lexer decides what is parsed, so
+            // a comment this missed would travel to the server's query log carrying whatever note
+            // somebody wrote while looking at member records.
+            if (c == '-' && index + 2 < length && text.charAt(index + 1) == '-'
+                && clearBefore(text, index) && spaceOrBreak(text.charAt(index + 2))) {
+                int end = index;
+                while (end < length && text.charAt(end) != '\n' && text.charAt(end) != '\r')
+                    end++;
+                ranges.add(new Range(index, end));
+                index = end;
+                continue;
+            }
             if (c == '/' && index + 1 < length) {
                 char next = text.charAt(index + 1);
                 if (next == '/') {
@@ -132,6 +184,17 @@ public final class DqlComments {
             index++;
         }
         return new Scan(ranges, false);
+    }
+
+    /** Nothing but a line start or whitespace in front of the marker, so it cannot be subtraction. */
+    private static boolean clearBefore(String text, int index) {
+        if (index == 0)
+            return true;                    // the start of the text is a line start: the lexer's ^
+        return spaceOrBreak(text.charAt(index - 1));
+    }
+
+    private static boolean spaceOrBreak(char c) {
+        return c == ' ' || c == '\t' || c == '\f' || c == '\n' || c == '\r';
     }
 
     /** One past the closing quote, or the end of the line a literal was left open on. */

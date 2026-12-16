@@ -43,12 +43,14 @@ public class DqlCommentsCheck {
         check("and nothing of the comment left",
               !spannedOut.contains("note") && !spannedOut.contains("/*"));
 
-        section("-- is NOT a comment, which is the whole surprise");
-        // Measured against the lexer, not read off the grammar: "-- a note" lexes as minus, minus and
-        // two identifiers, so it is the parser refusing an expression, not a comment being honoured.
-        // Blanking it here would be this client inventing a language the server does not speak.
-        check("it is left exactly where it was",
-              blanked("select 1 -- a note").equals("select 1 -- a note"));
+        section("-- became a comment in December 2026, and this section used to say it had not");
+        // It read "-- is NOT a comment, which is the whole surprise", and it was right until the .flex
+        // learned DashComment. Kept as a marker rather than deleted: the surprise ran the other way for
+        // years, and anyone reading an old statement needs to know which side of the change it is from.
+        // The new rule is checked below; what has NOT changed is that the client decides this for
+        // itself rather than trusting the server to ignore what it is sent.
+        check("now it is blanked like any other comment",
+              blanked("select 1 -- a note").equals("select 1          "));
 
         section("A quote is a state, so a comment inside one is text");
         check("// in a string is a string",
@@ -115,6 +117,68 @@ public class DqlCommentsCheck {
         String plain = "select name from Organization";
         check("the very same string", DqlComments.blank(plain) == plain);
 
+        section("SQL's comment, admitted only where it cannot be arithmetic");
+        check("after a statement", blanked("select 1 -- a note").equals("select 1          "));
+        check("on the first line, which is where a note is written",
+              blanked("-- a note\nselect 1").equals("         \nselect 1"));
+        check("two of them in a row",
+              blanked("-- one\n-- two\nselect 1").equals("      \n      \nselect 1"));
+        check("a bare marker at the end of a line", blanked("select 1 --\nselect 2")
+              .equals("select 1   \nselect 2"));
+
+        section("Arithmetic keeps its minus signs");
+        // THE WHOLE POINT OF THE RESTRICTION. PostgreSQL turns a--b into a, silently, and takes the
+        // rest of the line with it. Here both stay subtraction, so no stored expression can change
+        // meaning on the day this ships -- including one on production that no audit here can see.
+        check("touching an operand on both sides", unchanged("select a--b"));
+        check("space in front but not after", unchanged("select a --b"));
+        // THE CASE THAT NEEDS THE FRONT CHECK, and the one this section did not have until a mutation
+        // went looking: with a space only AFTER the marker, the space-after test alone still calls it a
+        // comment. "a-- b" is a minus applied to a negative b, and deleting the rest of the line here
+        // would be the silent truncation this whole restriction exists to prevent.
+        check("space after but not in front", unchanged("select a-- b"));
+        check("the spaced form of subtracting a negative", unchanged("select a - -b"));
+        check("an option-shaped word stays two minus signs", unchanged("select 1 --count"));
+        check("a marker at the very end, with nothing after it", unchanged("select 1 --"));
+        check("inside a string literal", unchanged("select '-- not a comment'"));
+
+        section("The scanner and the lexer see the same comments");
+        // THEY MUST NOT DRIFT. This scanner decides what is blanked before sending; the .flex decides
+        // what is parsed. A comment only the lexer knows is a note travelling to the server's query
+        // log; one only the scanner knows is code silently deleted from somebody's statement.
+        for (String sample : java.util.List.of(
+                "select 1 -- a note", "-- a note\nselect 1", "select a--b", "select a --b",
+                "select 1 --count", "select '-- not a comment'", "select 1 // a note", "select a-- b",
+                "select /* a */ 1", "select 1 --\nselect 2", "select a - -b")) {
+            // Over-blanking: the lexer must read the blanked text exactly as it reads the raw text,
+            // so nothing the scanner greyed out was ever code.
+            check("the same tokens with the comments blanked: " + sample.replace("\n", "\\n"),
+                  tokens(sample).equals(tokens(blanked(sample))));
+        }
+        // AND THE OTHER DIRECTION, which the comparison above cannot see either. If the LEXER were the
+        // more permissive of the two, it would swallow as a comment something the scanner left as code:
+        // the text is then unchanged by blanking, so raw and blanked tokenise identically and the check
+        // above passes while the two disagree completely. The property that catches it: every "--" still
+        // standing after blanking must be two minus signs, which is testable by spacing them apart --
+        // "a--b" and "a - -b" are the same statement to a lexer that has kept the restriction, and
+        // different to one that has lost it. (No string literals here: spacing a "--" inside one would
+        // change the literal itself and fail for a reason that is not drift.)
+        for (String sample : java.util.List.of(
+                "select 1--2", "select a--b", "select a-- b", "select a --b", "select 1 --count",
+                "select 1--2+3", "select a--b -- a note")) {
+            String survived = blanked(sample);
+            check("every -- left standing is still two minus signs: " + sample,
+                  tokens(survived).equals(tokens(survived.replace("--", "- -"))));
+        }
+
+        // Under-blanking, which is the privacy half and which the token comparison alone cannot see:
+        // a comment the scanner MISSES leaves the text unchanged, and unchanged text tokenises the
+        // same way. So the words themselves are looked for in what would be sent.
+        check("a note never survives into the text that would be sent",
+              !blanked("select 1 -- checking the Smith booking").contains("Smith")
+              && !blanked("-- checking the Smith booking\nselect 1").contains("Smith")
+              && !blanked("select 1 // checking the Smith booking").contains("Smith"));
+
         System.out.println();
         System.out.println("DqlCommentsCheck: " + pass + " passed, " + fail + " failed");
         System.exit(fail == 0 ? 0 : 1);
@@ -122,6 +186,25 @@ public class DqlCommentsCheck {
 
     private static String blanked(String text) {
         return DqlComments.blank(text);
+    }
+
+    /** Nothing here was treated as a comment. */
+    private static boolean unchanged(String text) {
+        return DqlComments.blank(text).equals(text);
+    }
+
+    /** What the real lexer makes of it, so the scanner can be held against the grammar itself. */
+    private static String tokens(String text) {
+        try {
+            dev.webfx.stack.orm.expression.parser.jflex.ExpressionLexer lexer =
+                new dev.webfx.stack.orm.expression.parser.jflex.ExpressionLexer(new java.io.StringReader(text));
+            StringBuilder out = new StringBuilder();
+            for (java_cup.runtime.Symbol s = lexer.next_token(); s != null && s.sym != 0; s = lexer.next_token())
+                out.append(s.sym).append(s.value == null ? "" : "=" + s.value).append(' ');
+            return out.toString();
+        } catch (Exception refused) {
+            return "the lexer refused: " + refused;
+        }
     }
 
     private static void section(String title) {

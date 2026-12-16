@@ -1,20 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project>
 
+    <description>Declares the server-side DeepL configuration (webfx.stack.cloud.deepl.server: API key and URL). It registers no route: the open /rest/deepl proxy it used to register let anyone spend the key, and was removed. An application reads this configuration from an endpoint of its own that knows its caller.</description>
+
     <exported-packages>
         <source-packages/>
         <resource-packages/>
     </exported-packages>
 
     <dependencies>
-        <used-by-source-modules>
-            <undetected-module>io-vertx-core</undetected-module>
-            <undetected-module>io-vertx-web</undetected-module>
-        </used-by-source-modules>
+        <used-by-source-modules/>
     </dependencies>
-
-    <providers>
-        <provider interface="dev.webfx.platform.boot.spi.ApplicationModuleBooter">dev.webfx.stack.cloud.deepl.server.ServerDeeplModuleBooter</provider>
-    </providers>
 
 </project>

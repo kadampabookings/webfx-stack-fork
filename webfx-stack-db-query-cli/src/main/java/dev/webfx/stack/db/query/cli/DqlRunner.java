@@ -107,7 +107,14 @@ public final class DqlRunner {
         QueryArgumentBuilder builder = QueryArgument.builder()
             .setDataSourceId(dataSourceId)
             .setLanguage(DQL)
-            .setStatement(statement)
+            // Blanked, not as typed. The server logs the statement it is given, and a comment is the one
+            // place in a statement where an operator writes prose: who they are looking at, and why. The
+            // window has blanked before every send since it was written; the terminal handed the text over
+            // exactly as typed, so the same note reached the log depending only on which door it came
+            // through. This is that door. Blanking replaces each comment character with a space instead of
+            // removing it, so a position the server reports still points at the right character, and it is
+            // idempotent, so the window blanking first costs nothing.
+            .setStatement(DqlComments.blank(statement))
             .setParameters(parameters)
             .setHasDqlRuntime(hasDqlRuntime)
             // The builder defaults this to FALSE, which tells the server the client has the column names
@@ -121,7 +128,7 @@ public final class DqlRunner {
         return builder.build();
     }
 
-    /** Runs a statement as written. */
+    /** Runs a statement as written, less its comments, which {@link #argumentFor} blanks before it goes. */
     public DqlResult run(String statement, Object[] parameters) {
         return run(statement, parameters, null);
     }
@@ -160,6 +167,12 @@ public final class DqlRunner {
             throw new IllegalArgumentException("A row limit must be positive; " + limit + " was given.");
         if (offset < 0)
             throw new IllegalArgumentException("A row offset cannot be negative; " + offset + " was given.");
+        // Blanked BEFORE the clause is appended, which is why this is here and not only at the send.
+        // "select 1 -- a note" + " limit 10" is "select 1 -- a note limit 10": the limit lands INSIDE the
+        // comment, the server reads no limit at all, and every row comes back. Measured on this class. An
+        // unpaged read of a large table is not a cosmetic fault here - it is how this tool once took
+        // staging down - and it is exactly the failure this method's name promises to prevent.
+        statement = DqlComments.blank(statement);
         String alreadyPaged = existingPagingClause(statement);
         if (alreadyPaged != null)
             throw new IllegalArgumentException(
@@ -188,7 +201,9 @@ public final class DqlRunner {
      * complete and is not.
      */
     public static String existingPagingClause(String statement) {
-        String tail = statement.strip().toLowerCase();
+        // A word inside a comment is not a clause: "select 1 -- no limit on this" was read as a statement
+        // that pages itself, and the paging was refused. Measured.
+        String tail = DqlComments.blank(statement).strip().toLowerCase();
         if (tail.endsWith(";"))
             tail = tail.substring(0, tail.length() - 1).strip();
         int lastClose = tail.lastIndexOf(')');

@@ -215,6 +215,19 @@ public class DqlColouringCheck {
                 "select 'a//b' from Organization",
                 "KKKKKK ...... KKKK CCCCCCCCCCCC");
 
+        // SQL'S COMMENT, which the editor has to grey or the operator is told nothing about why the
+        // rest of the line stopped mattering. The pair below is the whole rule in two lines: the same
+        // characters are a comment with space around them and subtraction without.
+        colours("-- with space around it greys the rest of the line",
+                "select name -- a note",
+                "KKKKKK FFFF #########");
+        // What matters here is the absence of '#': not one character of a--b is greyed, so the editor
+        // never suggests that half the line has stopped counting. ('.' is simply "no span" -- 'a' and
+        // 'b' are not in this check's vocabulary, so they earn no colour of their own either way.)
+        colours("but a--b is arithmetic, and not one character of it greys",
+                "select a--b",
+                "KKKKKK ....");
+
         System.exit(report("DqlColouringCheck"));
     }
 }
