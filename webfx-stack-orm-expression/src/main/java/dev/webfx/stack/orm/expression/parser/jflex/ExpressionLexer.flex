@@ -49,6 +49,18 @@ StringGraveAccentCharacter = [^\r\n`\\]
 Comment = {TraditionalComment} | {EndOfLineComment}
 TraditionalComment = "/*" [^*] ~"*/" | "/*" "*"+ "/"
 EndOfLineComment = "//" {InputCharacter}* {LineTerminator}?
+/* SQL's comment, admitted only where it cannot be arithmetic. "--" is a valid operator
+   sequence here -- 1--2 parses as 1-(-2) and means 3 -- so claiming it outright would turn
+   a--b silently into a, which is what PostgreSQL does and the one thing an expression
+   language must not do quietly to a price. Admitted only when a SPACE FOLLOWS, and (in the
+   rules below) only at the start of a line or after whitespace: "a--b" and "a --b" keep
+   their arithmetic, "-- note" and "x -- note" are comments. "--count" stays two minuses, so
+   the terminal's option-shaped words still fail loudly rather than vanishing. */
+/* SOMETHING MUST FOLLOW: a space, or the end of the line. Both parts optional let "--" match
+   on its own, so "1 --2" lost its minuses and became "1 2" -- a parse error where arithmetic
+   had been. Measured, not reasoned: the first version of this macro did exactly that, and the
+   same empty match broke a comment at the start of a line into two identifiers. */
+DashComment = "--" ( [ \t\f] {InputCharacter}* {LineTerminator}? | {LineTerminator} )
 OctDigit = [0-7]
 GroupBy = [Gg][Rr][Oo][Uu][Pp]{WhiteSpace}+[Bb][Yy]
 OrderBy = [Oo][Rr][Dd][Ee][Rr]{WhiteSpace}+[Bb][Yy]
@@ -158,6 +170,11 @@ OrderBy = [Oo][Rr][Dd][Ee][Rr]{WhiteSpace}+[Bb][Yy]
 
   /* comments */
     {Comment}                      { /* ignore */ }
+    /* AT A LINE'S START, or after whitespace: never between two operands, where it is subtraction.
+       The leading whitespace is eaten with the comment, which costs nothing -- whitespace is ignored
+       either way -- and is what lets the rule say "not touching an operand" without looking behind. */
+    ^ {DashComment}                { /* ignore */ }
+    {WhiteSpace} {DashComment}     { /* ignore */ }
 
   /* whitespace */
     {WhiteSpace}                   { /* ignore */ }
