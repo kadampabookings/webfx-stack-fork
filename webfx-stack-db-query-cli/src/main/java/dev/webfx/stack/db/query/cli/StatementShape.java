@@ -113,6 +113,71 @@ public final class StatementShape {
     }
 
     /**
+     * What the parser says is wrong with this statement, or null when it has no complaint.
+     *
+     * <p>Asked at the moment of RUN, never while typing. {@link #of} parses on every keystroke and is
+     * quiet about failing on purpose, because half a statement is unparseable by definition and a window
+     * that said so would be shouting at somebody mid-sentence. The same failure at the moment of sending
+     * is a different fact: the statement is finished, and the server it is going to will parse it,
+     * refuse it, and WRITE THAT DOWN. On production those log lines land in the same place the read
+     * census reads from, so a typo here is noise in a signal built to show real refusals.
+     *
+     * <h3>A question, never a refusal</h3>
+     *
+     * <p>What a caller does with this must be to ASK. This model and a deployed server's can legitimately
+     * disagree - the window is built from today's source and production runs the last deploy, so a field
+     * added since parses here and not there, and a field removed does the reverse. A tool that refused on
+     * the strength of its own parse would one day refuse a statement that worked. The javadoc at the top
+     * of this class says the same thing about the verb, and for the same reason.
+     *
+     * <h3>What it does not answer about</h3>
+     *
+     * <p>Null for text with no statement in it, because there is nothing to be wrong. Null, too, when no
+     * model is loaded: not knowing is not the same as knowing it is wrong, and an operator told their
+     * statement is broken by a tool that never looked at it learns to ignore the next warning as well.
+     *
+     * <p>A {@code call} and a transaction command are not DQL and the parser refuses both. Neither
+     * reaches this, because the caller turns them back before the DQL path begins - which is the same
+     * order {@code bind} already uses, for the same reason.
+     */
+    public static String parseRefusal(Object dataSourceId, String dql) {
+        String sent = DqlComments.blank(dql == null ? "" : dql);
+        if (sent.isBlank())
+            return null;
+        DataSourceModel model;
+        try {
+            model = DataSourceModelService.getDataSourceModel(dataSourceId);
+        } catch (Exception noModelToAsk) {
+            return null;
+        }
+        if (model == null)
+            return null;
+        try {
+            model.parseStatement(sent);
+            return null;
+        } catch (Exception refused) {
+            return reasonOf(refused);
+        }
+    }
+
+    /**
+     * What the parser actually complained about, unwrapped.
+     *
+     * <p>It throws a RuntimeException around an IllegalArgumentException, so the outer message is the
+     * inner one with a class name in front of it. What an operator is shown is the sentence the parser
+     * wrote - "Unable to resolve reference 'label' on class Event" - and not the plumbing it arrived in.
+     */
+    private static String reasonOf(Throwable thrown) {
+        Throwable deepest = thrown;
+        while (deepest.getCause() != null && deepest.getCause() != deepest)
+            deepest = deepest.getCause();
+        String said = deepest.getMessage();
+        if (said == null || said.isBlank())
+            said = deepest.getClass().getSimpleName();
+        return said.strip();
+    }
+
+    /**
      * The shape of an already-parsed statement, or null when there is no statement.
      *
      * <p>Public because a caller that already holds a {@link DomainModel} — a check, a batch tool — should

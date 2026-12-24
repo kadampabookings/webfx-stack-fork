@@ -165,6 +165,25 @@ public final class StatementShapeCheck {
               WritePreview.boundTo(update("Document", null, "verified=true", "event=2044"),
                                    java.util.List.of("1963")) != null);
 
+        section("What a parser that never looked is allowed to say about a statement: nothing");
+        // THE ONE THING THIS PROCESS CAN CHECK THAT THE WINDOW'S CHECKS CANNOT. parseRefusal exists so a
+        // window can warn an operator before sending a statement the server will refuse and log - but no
+        // domain model loads here (see the class javadoc), and a warning raised on the strength of not
+        // having looked would be the worst kind: right about nothing, wrong at random, and ignored by the
+        // second day. Null for everything is the correct answer when there is nothing to judge with.
+        check("with no model, a statement nobody could parse still draws no complaint",
+              StatementShape.parseRefusal("no-such-data-source", "select nonsense from Nowhere") == null);
+        check("nor does a perfectly good one",
+              StatementShape.parseRefusal("no-such-data-source", "select id from Document") == null);
+        check("nor does an empty statement, a null one, or a comment",
+              StatementShape.parseRefusal("no-such-data-source", "") == null
+              && StatementShape.parseRefusal("no-such-data-source", null) == null
+              && StatementShape.parseRefusal("no-such-data-source", "-- a note") == null);
+        // Asking is not supposed to be able to break the caller either: the window asks on the way to
+        // sending, and an exception here would stop a statement that the server might well have run.
+        check("and asking costs no exception, whatever the data source is called",
+              StatementShape.parseRefusal(null, "select id from Document") == null);
+
         System.exit(report("StatementShapeCheck"));
     }
 
