@@ -276,7 +276,8 @@ public class ChatReadScopeCheck {
         // (attendance's documentLine.document), then the statement reusing the FIRST hop, whose own rule reads the
         // SECOND (DocumentLine's document.event). In the first hop's ON it read a table joined after it:
         //   join message j2 on j2.id=r.message_id and (j3.viewer_person_id=$1) join conversation j3 on ...
-        // `missing FROM-clause entry for table "j3"`. In the WHERE, every hop is visible.
+        // `missing FROM-clause entry for table "j3"`. In the WHERE, every hop is visible. The two rules come to the
+        // same condition on the same row here, so it is written once (SqlBuild.isRequiredByWhere).
         ClientReadScope.registerProvider((dc, token) ->
             "ChatMessageReaction".equals(String.valueOf(dc))
                 ? ExpressionParser.parseExpression("message.conversation.viewerPerson=CALLER_PERSON", dc, model())
@@ -286,12 +287,12 @@ public class ChatReadScopeCheck {
         check("a reused first hop whose own rule reads the second hop is ruled in the WHERE, never in its own ON",
               "select id from ChatMessageReaction r order by message.content",
               "select r.id, r.id from chat_message_reaction as r join message j2 on j2.id=r.message_id"
-              + " join conversation j3 on j3.id=j2.conversation_id where (j3.viewer_person_id=$1) and (j3.viewer_person_id=$1)"
+              + " join conversation j3 on j3.id=j2.conversation_id where (j3.viewer_person_id=$1)"
               + " order by j2.content");
         check("(the statement reaching the first hop BEFORE the rule: a group, the rule reusing it)",
               "select id, message.content from ChatMessageReaction r",
               "select r.id, r.id, j2.content from chat_message_reaction as r"
-              + " join (message j2 join conversation j3 on j3.id=j2.conversation_id) on j2.id=r.message_id and (j3.viewer_person_id=$1)"
+              + " join (message j2 join conversation j3 on j3.id=j2.conversation_id) on j2.id=r.message_id"
               + " where (j3.viewer_person_id=$1)");
 
         System.out.println(fail == 0 ? "\nALL " + pass + " PASS" : "\n" + fail + " FAILED");

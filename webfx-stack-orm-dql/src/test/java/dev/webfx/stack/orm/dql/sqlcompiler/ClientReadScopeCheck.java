@@ -390,6 +390,39 @@ public class ClientReadScopeCheck {
               "select id from Person where email=$1", 5);
         ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
 
+        // ONE CONDITION, ONCE PER ROW. Attendance's and DocumentLine's rules follow the path to the booking, and
+        // Document has the same rule of its own: a statement reading all three carried three copies on one
+        // document row, which changes no result and ruins Postgres's estimates (28 s for a page that takes 1).
+        // See SqlBuild.isRequiredByWhere for the three conditions; each has its case below.
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> {
+            String rule = "DocumentLine".equals(String.valueOf(domainClass)) ? "document.organization=" + scopeToken
+                        : "Document".equals(String.valueOf(domainClass)) ? "organization=" + scopeToken : null;
+            return rule == null ? null : ExpressionParser.parseExpression(rule, domainClass, model());
+        });
+        check("a condition the WHERE requires is not repeated in an inner join's ON",
+              "select id from DocumentLine dl where document.ref=$1", 5,
+              "select dl.id, dl.id from document_line as dl join document j2 on j2.id=dl.document_id where (j2.\"ref\"=$1) and (j2.organization=5)");
+        check("a rule reached alone is still written",
+              "select id from DocumentLine dl where item=$1", 5,
+              "select dl.id, dl.id from document_line as dl join document j2 on j2.id=dl.document_id where (dl.item=$1) and (j2.organization=5)");
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> {
+            String rule = "DocumentLine".equals(String.valueOf(domainClass)) ? "document?.organization=" + scopeToken
+                        : "Document".equals(String.valueOf(domainClass)) ? "organization=" + scopeToken : null;
+            return rule == null ? null : ExpressionParser.parseExpression(rule, domainClass, model());
+        });
+        check("under a left join the ON keeps its copy (only a rule written with ?. gets there)",
+              "select id, document?.ref from DocumentLine dl", 5,
+              "select dl.id, dl.id, j2.\"ref\" from document_line as dl left join document j2 on j2.id=dl.document_id and (j2.organization=5) where (j2.organization=5)");
+        check("the client writing the condition's own text removes nothing",
+              "select id from Document d where organization=5", 5,
+              "select d.id, d.id from document as d where (d.organization=5) and (d.organization=5)");
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Document".equals(String.valueOf(domainClass)) ? ExpressionParser.parseExpression("organization=" + scopeToken, domainClass, model()) : null);
+        check("nor from a join's ON",
+              "select id from DocumentLine dl where document.organization=5", 5,
+              "select dl.id, dl.id from document_line as dl join document j2 on j2.id=dl.document_id and (j2.organization=5) where j2.organization=5");
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+
         // THE GATE. Every table a statement reads is asked about in one place, SqlBuild.admitToFrom - tier
         // check and scope condition both - and a build refuses to render SQL for a table that did not come
         // through it. So a way into the FROM clause added later without a decision is an error, not a table

@@ -909,6 +909,33 @@ public final class SqlBuild {
                     }
     }
 
+    /**
+     * Whether the scope condition {@code predicate} of {@code join} need not be written in its ON, because the
+     * WHERE already requires the very same one.
+     *
+     * <p><b>Why it matters.</b> Rules of several classes meet on one row: Attendance's and DocumentLine's follow
+     * the path to the booking, and Document has the same rule of its own, so a statement reading all three
+     * carried it three times on one document alias. Postgres multiplies the selectivity of each copy as if
+     * they were independent, expects far too few rows, and starts from the caller's whole granted set: the
+     * household page took 28 s where one copy takes 1 s (staging, organisation 1, 2026-12-29).
+     *
+     * <p><b>Why it is safe.</b> Three conditions, each needed:
+     * <ul>
+     *   <li>the texts are identical, inside ONE build: same SQL aliases, so same rows, and same parameter
+     *       numbers. A rule that differs in anything is written as before;</li>
+     *   <li>the other copy is one the SERVER ANDed onto the WHERE ({@link #andWhere}), where it stands alone in
+     *       its parentheses. The author's filter is not looked at: what a client wrote removes nothing;</li>
+     *   <li>the join is INNER, where a condition means the same in the ON and in the WHERE. Under a left join
+     *       the ON copy nulls the joined columns instead of excluding the row, so it stays. (No live
+     *       rule reaches that: one that follows a path makes its joins inner unless it is written with ?.)</li>
+     * </ul>
+     * Asked when the SQL is rendered, when the last condition has arrived (andWhere refuses one after that)
+     * and {@code leftOuter} has settled.
+     */
+    private boolean isRequiredByWhere(Join join, String predicate) {
+        return !join.leftOuter && clauses.hasWhereCondition(predicate);
+    }
+
     /** Whether a scope condition of this join registered joins of its own, to be written inside its group. */
     private boolean hasNestedJoins(Join owner) {
         for (Map<Join, Join> tableJoins : joins.values())
@@ -1010,10 +1037,14 @@ public final class SqlBuild {
                     sb.append(table1Alias).append('.');
                 sb.append(column1Name);
             }
+            // Each condition once: not again when the WHERE requires it, nor twice in this ON.
+            java.util.Set<String> predicates = new java.util.LinkedHashSet<>();
             if (scopePredicate != null)
-                sb.append(" and (").append(scopePredicate).append(')');
+                predicates.add(scopePredicate);
             if (groupPredicates != null)
-                for (String predicate : groupPredicates)
+                predicates.addAll(groupPredicates);
+            for (String predicate : predicates)
+                if (build == null || !build.isRequiredByWhere(this, predicate))
                     sb.append(" and (").append(predicate).append(')');
         }
 
