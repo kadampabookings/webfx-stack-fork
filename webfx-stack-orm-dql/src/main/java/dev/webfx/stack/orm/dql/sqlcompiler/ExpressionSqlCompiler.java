@@ -395,6 +395,8 @@ public final class ExpressionSqlCompiler {
             }
         sqlBuild.setDistinct(select.isDistinct());
         boolean grouped = select.getGroupBy() != null;
+        sqlBuild.setSelectFields(select.getFields());
+        sqlBuild.setGroupBy(select.getGroupBy());
         // The select list: the id column the compiler adds, then the fields the statement wrote.
         boolean implicitId = select.isIncludeIdColumn() || select.getFields() == null /* <= because a SQL select must have at least 1 column to read */;
         Runnable addImplicitId = () -> sqlBuild.addColumnInClause(select.isUseRowNumberAsId() ? null : sqlBuild.getTableAlias(), select.isUseRowNumberAsId() ? "row_number() over ()" : modelReader.getDomainClassPrimaryKeySqlColumnName(select.getDomainClass()), null, null, SqlClause.SELECT, "", grouped, false, true);
@@ -532,6 +534,7 @@ public final class ExpressionSqlCompiler {
         // against the caller's own filter - both sides parenthesised - is SqlClauses.where.
         if (scopeSql != null)
             sqlBuild.andWhere(scopeSql);
+        sqlBuild.setOrderBy(dqlStatement.getOrderBy());
         if (dqlStatement.getOrderBy() != null)
             compileExpression(dqlStatement.getOrderBy(), new Options(sqlBuild, SqlClause.ORDER_BY, ", ", grouped, false, false, modelReader));
         if (dqlStatement.getLimit() != null && dbmsSyntax != HsqlSyntax.get()) // temporary fix

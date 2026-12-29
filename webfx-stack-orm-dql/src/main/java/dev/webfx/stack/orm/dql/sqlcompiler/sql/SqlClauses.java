@@ -92,11 +92,20 @@ final class SqlClauses {
         }
     }
 
-    /** ANDs a condition onto the WHERE: the author's own filter and every such condition must all hold. */
+    /**
+     * ANDs a condition onto the WHERE: the author's own filter and every such condition must all hold. One
+     * that is already there, to the letter, is not written again - see {@link SqlBuild#isRequiredByWhere}.
+     */
     void andWhere(String conditionSql) {
         if (whereConditions == null)
             whereConditions = new ArrayList<>();
-        whereConditions.add(conditionSql);
+        if (!whereConditions.contains(conditionSql))
+            whereConditions.add(conditionSql);
+    }
+
+    /** Whether this very condition was ANDed onto the WHERE. The author's own filter is never looked at. */
+    boolean hasWhereCondition(String conditionSql) {
+        return whereConditions != null && whereConditions.contains(conditionSql);
     }
 
     /**

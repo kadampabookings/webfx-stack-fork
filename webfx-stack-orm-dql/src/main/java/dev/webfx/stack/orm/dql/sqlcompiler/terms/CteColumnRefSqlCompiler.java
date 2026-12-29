@@ -17,7 +17,7 @@ public final class CteColumnRefSqlCompiler extends AbstractTermSqlCompiler<CteCo
     public void compileExpressionToSql(CteColumnRef e, Options o) {
         // CTE column aliases are user-defined names, not domain model field names — no snake_case conversion
         o.build.prepareAppend(o)
-                .append(o.build.getSqlAlias(e.getCteAlias()))
+                .append(o.build.getComputedRowSqlAlias(e.getCteAlias())) // refused if the name is a table here
                 .append('.')
                 .append(e.getFieldName());
     }

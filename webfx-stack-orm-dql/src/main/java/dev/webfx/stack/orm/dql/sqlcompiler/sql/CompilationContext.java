@@ -43,9 +43,13 @@ public final class CompilationContext {
      * avoids all of them - see SqlBuild.generateAlias. Statement-wide, not per root build: a lateral subquery
      * must not number its table {@code t1} under an outer {@code Document t1} and shadow it, and a generated
      * alias skips a name written in ANOTHER root of the statement too (a CTE body, a union branch).
+     * Held in lower case, as Postgres reads them - see {@link SqlBuild#foldedAlias}.
      * (History: H-08.)
      */
     private final Set<String> userAliases = new HashSet<>();
+    /** The build whose lateral subquery is being compiled, or null - see SqlBuild.enclosing. */
+    private SqlBuild lateralEnclosing;
+    private int outputExpressionUses;
     /** Non-null exactly while a scope condition is being compiled: the row it filters. */
     private ScopeRow scopeRow;
     /**
@@ -69,8 +73,35 @@ public final class CompilationContext {
         return parameters;
     }
 
-    public Set<String> getUserAliases() {
-        return userAliases;
+    /** Refuses a name Postgres would cut short (63 bytes): two such names could be one to it. */
+    public void addUserAlias(String alias) {
+        if (alias.length() > 63)
+            throw new IllegalArgumentException("Alias '" + alias + "' is too long - 63 characters at most");
+        userAliases.add(SqlBuild.foldedAlias(alias));
+    }
+
+    /**
+     * An 'as' name used inside another's expression repeats that expression each time, so a few hundred
+     * characters (`a=a as b, b=b as c...`) could double into gigabytes of SQL. No real statement comes near.
+     */
+    void countOutputExpressionUse() {
+        if (++outputExpressionUses > 64)
+            throw new IllegalArgumentException("This statement uses its 'as' names too many times");
+    }
+
+    SqlBuild getLateralEnclosing() {
+        return lateralEnclosing;
+    }
+
+    /** Returns the previous one, to be given back when the lateral is compiled. */
+    SqlBuild enterLateral(SqlBuild enclosing) {
+        SqlBuild previous = lateralEnclosing;
+        lateralEnclosing = enclosing;
+        return previous;
+    }
+
+    public boolean isUserAlias(String alias) {
+        return userAliases.contains(SqlBuild.foldedAlias(alias));
     }
 
     public void declareCteTableColumns(String cteSqlName, Set<String> columns) {
