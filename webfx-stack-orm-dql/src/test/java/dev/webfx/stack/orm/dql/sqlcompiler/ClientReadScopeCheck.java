@@ -353,6 +353,42 @@ public class ClientReadScopeCheck {
               "select id from Document j2 where person.email=$1", null,
               "select j2.id, j2.id from document as j2 join person j3 on j3.id=j2.person_id where j3.email=$1");
 
+        // THE SAME NAME IN ANOTHER CASE. An alias is emitted unquoted and Postgres folds it to lower case, so J2
+        // and j2 are one name to it, whatever Java says. Compared as spelled until 2026-12-29: the first two
+        // failed in Postgres ("specified more than once"), and in the next three a correlation bound to the
+        // subquery's own row - in a rule, that is the capture above, one capital letter away.
+        check("a caller alias in capitals still keeps its name from a join",
+              "select id from Document J2 where person.email=$1", null,
+              "select J2.id, J2.id from document as J2 join person j3 on j3.id=J2.person_id where j3.email=$1");
+        check("two aliases of one select differing by case are two tables",
+              "select id from Document P, Document p where event=$1", null,
+              "select P.id, P.id from document as P, document as t2 where P.event=$1");
+        check("and a subquery's is not its enclosing select's",
+              "select id from Person P where exists(select Document p where event=$1)", null,
+              "select P.id, P.id from person as P where exists(select tt1.id from document as tt1 where tt1.event=$1)");
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+        check("a caller alias in capitals spelled like a generated one does not capture 'this'",
+              "select id from Person TT1 where email=$1", 5,
+              "select TT1.id, TT1.id from person as TT1 where (TT1.email=$1) and (exists(select tt2.id from document as tt2 where tt2.event=5 and tt2.person_id=TT1.id))");
+        ClientReadScope.registerProvider((domainClass, scopeToken) ->
+            "Person".equals(String.valueOf(domainClass))
+                ? ExpressionParser.parseExpression("exists(select Document p where event=" + scopeToken + " and person=this)", domainClass, model())
+                : null);
+        check("nor does a rule's own alias take the caller's in capitals",
+              "select id from Person P where email=$1", 5,
+              "select P.id, P.id from person as P where (P.email=$1) and (exists(select tt1.id from document as tt1 where tt1.event=5 and tt1.person_id=P.id))");
+        ClientReadScope.registerProvider((domainClass, scopeToken) -> null);
+        check("a caller alias in capitals does not shadow the generated one around it",
+              "select id from Person where exists(select Document T1 where event=$1)", null,
+              "select t1.id, t1.id from person as t1 where exists(select tt1.id from document as tt1 where tt1.event=$1)");
+
+        checkRefused("two aliases Postgres would cut to the same 63 characters are refused",
+              "select id from Person aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaax where exists(select id from Document aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay where event=$1)", null);
+        // The names around a lateral, which has no parent build: pinned on the real model in dql-sql-corpus.
+
         // AN ALIAS WRITTEN ON A DOT PATH. `d.[person as d]` named the person join `d`, the select's own alias,
         // and every column emitted for the document row from then on went to the person row - including the
         // scope condition, which is compiled after the caller's where. Measured before the fix: a rule

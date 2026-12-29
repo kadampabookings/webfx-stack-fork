@@ -1,7 +1,10 @@
 package dev.webfx.stack.orm.dql.sqlcompiler.sql;
 
 import dev.webfx.stack.orm.expression.Expression;
+import dev.webfx.stack.orm.expression.terms.Alias;
 import dev.webfx.stack.orm.expression.terms.As;
+import dev.webfx.stack.orm.expression.terms.ExpressionArray;
+import dev.webfx.stack.orm.expression.terms.Ordered;
 import dev.webfx.stack.orm.dql.sqlcompiler.lci.CompilerDomainModelReader;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.DbmsSqlSyntax;
 import dev.webfx.stack.orm.dql.sqlcompiler.sql.dbms.HsqlSyntax;
@@ -41,6 +44,12 @@ public final class SqlBuild {
      * Temporary fields used during SQL compilation **
      */
     private final SqlBuild parent;
+    /**
+     * For the root build of a lateral subquery: the build whose FROM holds it. A lateral is compiled with no
+     * parent, but SQL lets it name the tables before it, so its aliases have to be told apart from theirs.
+     * Used for NAMES only: a lateral is scoped, numbered and rendered on its own.
+     */
+    private final SqlBuild enclosing;
     private final String tableAlias;
     private Object compilingClass;
     private String compilingTableAlias;
@@ -67,6 +76,8 @@ public final class SqlBuild {
      */
     private final Set<String> generatedAliases = new HashSet<>();
     private final Set<String> joinAliases = new HashSet<>();
+    /** Those of them that are also, by coincidence, the name the statement wrote for that same row. */
+    private final Set<String> writtenGeneratedAliases = new HashSet<>();
     /** The SQL aliases of the tables that came in through {@link #admitToFrom} - which must be all of them. */
     private final Set<String> admittedAliases = new HashSet<>();
     private final HashMap<String, QueryColumnToEntityFieldMapping> fullColumnNameToColumnMappings = new HashMap<>(); // tableAlias.columnName => columnMapping
@@ -90,6 +101,7 @@ public final class SqlBuild {
             throw new IllegalArgumentException("A build with no parent must be given the statement's CompilationContext");
         if (context != null && context != this.context)
             throw new IllegalArgumentException("A subquery is compiled with its parent's CompilationContext, not one of its own");
+        this.enclosing = parent != null ? null : this.context.getLateralEnclosing();
         this.compilingClass = this.selectDomainClass = selectDomainClass;
         String tableName = modelReader.getDomainClassSqlTableName(selectDomainClass);
         this.compilingTableAlias = this.tableAlias = tableAlias == null ? generateAlias(false) : declareUserAlias(tableAlias);
@@ -324,7 +336,8 @@ public final class SqlBuild {
      *  1. a GENERATED alias is never one a caller wrote anywhere in the statement, nor one already visible
      *     from this build (its own aliases and those of the selects enclosing it) - generateAlias;
      *  2. an alias a caller WROTE keeps its spelling in SQL unless that spelling is already a generated alias
-     *     visible from here, or - inside a data scope condition - any alias visible from here. It is then
+     *     visible from here, or another visible alias in a different case, or - inside a data scope
+     *     condition - any alias visible from here. It is then
      *     emitted under a generated alias instead, and the written name stays a DQL-level (logical) alias
      *     that resolves to it - declareUserAlias.
      *
@@ -337,13 +350,62 @@ public final class SqlBuild {
      *
      * Outside a scope condition a caller's alias that repeats an enclosing caller alias is left alone: that
      * is ordinary shadowing, it resolves the same way in DQL and in SQL, and renaming it would change the
-     * emitted SQL of statements that are correct today.
+     * emitted SQL of statements that are correct today. One that repeats it in another CASE is renamed: DQL
+     * tells P from p and Postgres, which folds an unquoted name, does not, so the two would disagree on which
+     * row is meant. Every comparison between SQL aliases is made on the folded name for that reason; DQL's
+     * own names stay case-sensitive. (Until 2026-12-29 they were compared as spelled, so a caller's TT1 took
+     * the reference a rule made to its scoped row, exactly as tt1 once did.)
      */
+
+    /** An alias as Postgres reads it: emitted unquoted, so folded to lower case. A DQL identifier is ASCII. */
+    static String foldedAlias(String alias) {
+        return alias.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** Whether a table, join or lateral of this build has a SQL alias that Postgres reads as this one. */
+    private boolean declaresSqlAlias(String alias) {
+        for (String declared : orderedAliases)
+            if (foldedAlias(declared).equals(foldedAlias(alias)))
+                return true;
+        return false;
+    }
+
+    /** The build SQL looks a name up in after this one: the enclosing select, or what holds this lateral. */
+    private SqlBuild outer() {
+        return parent != null ? parent : enclosing;
+    }
+
+    /** The build outside the lateral this one is in that declares the DQL name, or null. */
+    private SqlBuild getLogicalAliasBuildOutsideLateral(String logicalAlias) {
+        for (SqlBuild b = this; b != null; b = b.outer())
+            if (b.enclosing != null) {
+                SqlBuild build = b.enclosing.getLogicalAliasBuild(logicalAlias);
+                if (build != null)
+                    return build;
+            }
+        return null;
+    }
+
+    private boolean isInLateral() {
+        SqlBuild root = this;
+        while (root.parent != null)
+            root = root.parent;
+        return root.enclosing != null;
+    }
 
     /** Whether this build declares the name: as a SQL alias (table, join, lateral) or as a logical alias. */
     private boolean declaresAlias(String alias) {
         return tableAliases.containsKey(alias) || orderedAliases.contains(alias)
                || logicalAliases != null && logicalAliases.containsKey(alias);
+    }
+
+    /** Whether a name written in this build is emitted under this SQL alias, which is not its spelling. */
+    private boolean namesAlias(String sqlAlias) {
+        if (logicalAliases != null)
+            for (Map.Entry<String, String> entry : logicalAliases.entrySet())
+                if (entry.getValue().equals(sqlAlias) && !entry.getKey().equals(sqlAlias))
+                    return true;
+        return false;
     }
 
     /** A new SQL alias for this build - see rule 1 above. The caller registers it in the FROM. */
@@ -352,14 +414,19 @@ public final class SqlBuild {
         StringBuilder prefix = new StringBuilder();
         for (SqlBuild b = this; b != null; b = b.parent)
             prefix.append(c);
-        Set<String> userAliases = context.getUserAliases();
         String alias;
         // Starts where it always did, so a statement with nothing to avoid compiles to the SQL it always has.
         for (int n = tableAliases.size() + 1; ; n++) {
             alias = prefix.toString() + n;
-            boolean taken = userAliases.contains(alias);
+            boolean taken = context.isUserAlias(alias);
             for (SqlBuild b = this; !taken && b != null; b = b.parent)
                 taken = b.declaresAlias(alias);
+            // Outside a lateral, only the generated aliases that a written name stands for: nothing else
+            // generated out there can be named from in here, and avoiding it all would renumber every lateral.
+            for (SqlBuild b = this; !taken && b != null; b = b.outer())
+                if (b.enclosing != null)
+                    for (SqlBuild e = b.enclosing; !taken && e != null; e = e.parent)
+                        taken = e.namesAlias(alias);
             if (!taken)
                 break;
         }
@@ -378,9 +445,11 @@ public final class SqlBuild {
     private String declareUserAlias(String userAlias) {
         boolean rename = false;
         boolean inScopeCondition = isCompilingScopeCondition();
-        for (SqlBuild b = this; !rename && b != null; b = b.parent)
-            rename = b.generatedAliases.contains(userAlias) || inScopeCondition && b.declaresAlias(userAlias);
-        context.getUserAliases().add(userAlias);
+        for (SqlBuild b = this; !rename && b != null; b = b.outer())
+            rename = b.generatedAliases.contains(foldedAlias(userAlias))
+                || b.declaresSqlAlias(userAlias) && !b.orderedAliases.contains(userAlias)
+                || inScopeCondition && b.declaresAlias(userAlias);
+        context.addUserAlias(userAlias);
         if (!rename)
             return userAlias;
         String sqlAlias = generateAlias(false);
@@ -411,7 +480,138 @@ public final class SqlBuild {
     }
 
     public String getSqlAlias(String logicalAlias) {
-        return getSqlAlias(logicalAlias, getLogicalAliasBuild(logicalAlias));
+        SqlBuild logicalAliasBuild = getLogicalAliasBuild(logicalAlias);
+        if (logicalAliasBuild == null)
+            logicalAliasBuild = getLogicalAliasBuildOutsideLateral(logicalAlias);
+        return getSqlAlias(logicalAlias, logicalAliasBuild);
+    }
+
+    /**
+     * The SQL alias of a table, CTE or lateral the statement names. In a lateral a name nothing declares yet
+     * is refused: emitted as written, Postgres would resolve it, to a row DQL did not mean.
+     */
+    public String getDeclaredSqlAlias(String alias) {
+        if (isInLateral() && getLogicalAliasBuild(alias) == null && getLogicalAliasBuildOutsideLateral(alias) == null)
+            throw new IllegalArgumentException("Alias '" + alias + "' is not declared before the lateral subquery that uses it");
+        return getSqlAlias(alias);
+    }
+
+    /**
+     * The SQL alias of the row a name stands for, provided it IS a row of {@code domainClass} - the class its
+     * columns are checked against - or null. An 'as' name of the select list is not one (`event as x` names a
+     * value): Postgres would read `x.name` on whatever table it knows as x.
+     */
+    public String getRowSqlAlias(String alias, Object domainClass, CompilerDomainModelReader modelReader) {
+        SqlBuild build = getLogicalAliasBuild(alias);
+        if (build == null)
+            build = getLogicalAliasBuildOutsideLateral(alias);
+        if (build == null || domainClass == null)
+            return null;
+        String sqlAlias = getSqlAlias(alias, build);
+        // An alias the compiler made up is not a name the statement gave a row. (`document as j2, j2.ref`: the
+        // j2 of a join a scope rule made, reached here without that table being admitted for the statement.)
+        // Unless the statement wrote that very name too, for a CTE (`with t1 as ...`) or a path (`[person as j2]`).
+        if (sqlAlias.equals(alias) && build.generatedAliases.contains(alias) && !build.writtenGeneratedAliases.contains(alias))
+            return null;
+        boolean isRow = build.lateralSqlMap != null && build.lateralSqlMap.containsKey(sqlAlias)
+            || modelReader.getDomainClassSqlTableName(domainClass).equals(build.tableAliases.get(sqlAlias));
+        return isRow ? sqlAlias : null;
+    }
+
+    /*
+     * THE 'AS' NAMES OF THE SELECT LIST. SQL knows such a name in one place only, as a whole ORDER BY key (and
+     * a GROUP BY one, if no table has a column of that name); in any other it is read as a column of the tables, or as a whole row of the table with that alias - past
+     * the domain model and its denied columns (`1=1 as t1, t1::text`). So it is emitted there alone, and
+     * everywhere else the expression it was given to is compiled in its place.
+     */
+
+    private Expression<?> selectFields;
+    private List<String> outputColumns;
+    private Expression<?> groupBy;
+    private Expression<?> orderBy;
+
+    public void setSelectFields(Expression<?> selectFields) {
+        this.selectFields = selectFields;
+    }
+
+    public void setGroupBy(Expression<?> groupBy) {
+        this.groupBy = groupBy;
+    }
+
+    public void setOrderBy(Expression<?> orderBy) {
+        this.orderBy = orderBy;
+    }
+
+    /**
+     * How this very term is written when it is a whole key of this select's ORDER BY or GROUP BY and the
+     * select list carries its name: the name, as the select list spells it, in an ORDER BY; the column's
+     * position in a GROUP BY, where Postgres would take a table's column of that name first. Null for any
+     * other use, a nested select's included, whose list carries no names.
+     */
+    public String getOutputKeySql(Alias<?> alias, SqlClause clause) {
+        Expression<?> keys = clause == SqlClause.ORDER_BY ? orderBy : clause == SqlClause.GROUP_BY ? groupBy : null;
+        if (keys == null || !isWholeKey(alias, keys))
+            return null;
+        String name = dbmsSyntax.quoteColumnIfReserved(alias.getName());
+        if (outputColumns == null) // once: the select list is complete before the first key is compiled
+            outputColumns = getSelectColumns();
+        List<String> columns = outputColumns;
+        for (int i = 0; i < columns.size(); i++)
+            if (columns.get(i).endsWith(" as " + name))
+                return clause == SqlClause.ORDER_BY ? name : String.valueOf(i + 1);
+        return null;
+    }
+
+    private static boolean isWholeKey(Alias<?> alias, Expression<?> keys) {
+        for (Expression<?> key : keys instanceof ExpressionArray ? ((ExpressionArray<?>) keys).getExpressions() : new Expression<?>[] { keys })
+            if (key == alias || key instanceof Ordered && ((Ordered<?>) key).getOperand() == alias)
+                return true;
+        return false;
+    }
+
+    /**
+     * Compiles something against this select's own row, as its select list is, wherever the name was used
+     * (`event.(q)` is compiling on the event).
+     */
+    public void compileOnSelectRow(Runnable compilation) {
+        Object previousClass = compilingClass;
+        String previousAlias = compilingTableAlias;
+        compilingClass = selectDomainClass;
+        compilingTableAlias = tableAlias;
+        try {
+            compilation.run();
+        } finally {
+            compilingClass = previousClass;
+            compilingTableAlias = previousAlias;
+        }
+    }
+
+    /** What this select gave the 'as' name to; refused if it gave it to nothing. */
+    public Expression<?> getOutputExpression(String name) {
+        context.countOutputExpressionUse();
+        Expression<?>[] fields = selectFields instanceof ExpressionArray ? ((ExpressionArray<?>) selectFields).getExpressions() : new Expression<?>[] { selectFields };
+        for (Expression<?> field : fields)
+            if (field instanceof As && name.equals(((As<?>) field).getAlias()))
+                return ((As<?>) field).getOperand();
+        throw new IllegalArgumentException("'" + name + "' cannot be used here: it is neither a table of this statement nor an 'as' name of this select");
+    }
+
+    /**
+     * The SQL alias of a CTE or a lateral, for a column its body named. The parser knows such a column by the
+     * alias's name alone, and the column is emitted as written, past the domain model and its denied columns.
+     * So the row the name denotes HERE has to be the CTE's or the lateral's: were it a table that took the
+     * name in an inner select, the caller would read that table's column of any name they chose.
+     */
+    public String getComputedRowSqlAlias(String alias) {
+        SqlBuild build = getLogicalAliasBuild(alias);
+        if (build == null)
+            build = getLogicalAliasBuildOutsideLateral(alias);
+        if (build != null) {
+            String sqlAlias = getSqlAlias(alias, build);
+            if (build.readsCte(sqlAlias) || build.lateralSqlMap != null && build.lateralSqlMap.containsKey(sqlAlias))
+                return sqlAlias;
+        }
+        throw new IllegalArgumentException("'" + alias + "' is not a CTE or a lateral subquery here, so its columns cannot be read by the names one gave them");
     }
 
     private String getSqlAlias(String logicalAlias, SqlBuild logicalAliasBuild) {
@@ -457,8 +657,8 @@ public final class SqlBuild {
     private QueryColumnToEntityFieldMapping addColumnInClause(String tableAlias, String columnName, Object fieldId, Object foreignFieldClassId, SqlClause clause, String separator, boolean grouped, boolean isBoolean, boolean generateQueryMapping, boolean resolveLogicalAlias) {
         if (clause == SqlClause.INSERT || clause == SqlClause.VALUES || clause == SqlClause.UPDATE /* Postgres doesn't like alias in set clause */)
             tableAlias = null;
-        else if (resolveLogicalAlias)
-            tableAlias = getSqlAlias(tableAlias);
+        else if (resolveLogicalAlias && tableAlias != null)
+            tableAlias = getDeclaredSqlAlias(tableAlias);
         String fullColumnName = dbmsSyntax.quoteColumnIfReserved(columnName);
         if (tableAlias != null)
             fullColumnName = tableAlias + '.' + fullColumnName;
@@ -504,6 +704,8 @@ public final class SqlBuild {
         // Register a logical alias so that Alias references using the CTE name (e.g. "ep") resolve to
         // the generated SQL table alias (e.g. "tt1"), ensuring JOINs are stored and emitted correctly.
         recordLogicalAlias(cteName, tableAlias);
+        if (cteName.equals(tableAlias))
+            writtenGeneratedAliases.add(tableAlias);
     }
 
     /** Whether the rows at this SQL alias are a CTE's - what its body returned - rather than a table's. */
@@ -557,10 +759,12 @@ public final class SqlBuild {
             // Part of this statement, so compiled with its context - but not as part of a scope condition
             // being compiled, should there be one: see CompilationContext.suspendScopeCondition.
             CompilationContext.ScopeRow suspended = context.suspendScopeCondition();
+            SqlBuild previousEnclosing = context.enterLateral(this);
             try {
                 SqlCompiled compiled = dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler.compileNestedSelect(subquery, context, dev.webfx.stack.orm.dql.sqlcompiler.ReadMode.SQL_ONLY, dbmsSyntax, modelReader);
                 lateralSqlMap.put(alias, compiled.getSql());
             } finally {
+                context.enterLateral(previousEnclosing);
                 context.exitScopeCondition(suspended);
             }
         } else if (subquery.getFields() != null) {
@@ -657,8 +861,13 @@ public final class SqlBuild {
 
     public String addJoinCondition(String table1Alias, String column1Name, String table2Alias, String table2Name, String column2Name, boolean leftOuter, Object table2DomainClass, CompilerDomainModelReader modelReader) {
         SqlBuild logicalAliasBuild = getLogicalAliasBuild(table1Alias);
-        if (logicalAliasBuild == null)
+        if (logicalAliasBuild == null) {
+            // The join would belong to a table this lateral does not hold, so it was never written, and its
+            // alias (j2) was read as whatever join of that name the statement has outside.
+            if (getLogicalAliasBuildOutsideLateral(table1Alias) != null)
+                throw new IllegalArgumentException("A lateral subquery cannot follow a path from '" + table1Alias + "', which is declared outside it");
             logicalAliasBuild = this;
+        }
         return logicalAliasBuild.addJoinCondition2(table1Alias, column1Name, table2Alias, table2Name, column2Name, leftOuter, table2DomainClass, modelReader);
     }
 
@@ -746,11 +955,12 @@ public final class SqlBuild {
                 for (SqlBuild b = this; b != null; b = b.parent)
                     if (b.declaresAlias(table2Alias))
                         throw new IllegalArgumentException("Alias '" + table2Alias + "' is already in use in this statement, so it cannot also name a join - choose another name");
-                context.getUserAliases().add(table2Alias);
+                context.addUserAlias(table2Alias);
             }
             recordLogicalAlias(table2Alias, join.table2Alias);
             return table2Alias;
-        }
+        } else
+            writtenGeneratedAliases.add(table2Alias);
         return join.table2Alias;
     }
 

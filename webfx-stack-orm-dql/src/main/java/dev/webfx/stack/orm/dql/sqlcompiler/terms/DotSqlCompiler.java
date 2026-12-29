@@ -57,6 +57,17 @@ public final class DotSqlCompiler extends AbstractTermSqlCompiler<Dot<?>> {
         } else if (left instanceof Alias<?> alias) {
             leftSql = null;
             rightClass = alias.getDomainClass();
+            // Not a row of that class: an 'as' name of the select list (`event as x, x.name`), so a path from
+            // what it was given to. Emitted as written, `x` would be whatever table Postgres knows as x.
+            o.build.getDeclaredSqlAlias(alias.getName());
+            if (o.build.getRowSqlAlias(alias.getName(), rightClass, o.modelReader) == null) {
+                Expression<?> reference = o.build.getOutputExpression(alias.getName());
+                if (!(reference instanceof Symbol || reference instanceof Dot || reference instanceof Alias))
+                    throw new IllegalArgumentException("'" + alias.getName() + "' is not a reference to a row, so it has no fields");
+                o.build.compileOnSelectRow(() ->
+                    compileChildExpressionToSql(Dot.dot(reference, dot.getRight(), dot.isOuterJoin(), o.readForeignFields), o));
+                return;
+            }
             rightTableAlias = alias.getName();
         } else // should never occur
             leftSql = rightTableAlias = null;
