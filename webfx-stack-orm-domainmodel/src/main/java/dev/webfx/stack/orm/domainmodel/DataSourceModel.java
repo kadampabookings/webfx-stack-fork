@@ -126,6 +126,51 @@ public final class DataSourceModel implements HasDomainModel {
         return ExpressionSqlCompiler.compileStatement(statement, getDbmsSqlSyntax(), getCompilerDomainModelReader());
     }
 
+    /**
+     * The first function this statement's SENDER calls that {@code allowed} does not admit, or null when
+     * there is none. A call the domain model wrote (a field's own definition) is not judged.
+     *
+     * <p>For a client's WRITE, which never meets the reader that judges a client's read. A write reads too:
+     * {@code update Person set street = interpret_brackets('[email]', 123, 'en') where id = $1} stores
+     * another booking's email in a column the writer may read back, so the functions a client may call have
+     * to be the same list on both paths. Answered by compiling, for the reason the read path is: the compiler
+     * emits a function's name from one place, so the call cannot be phrased past it.
+     *
+     * <p>Null as well when the statement does not compile for some other reason. That is not a pass: the real
+     * compilation is this one with a different reader, fails at the same point, and nothing runs.
+     */
+    public String firstFunctionCallNotAllowed(DqlStatement<?> statement, java.util.function.Predicate<String> allowed) {
+        CompilerDomainModelReader delegate = getCompilerDomainModelReader();
+        CompilerDomainModelReader reader = new CompilerDomainModelReader() {
+            @Override public String getDomainClassSqlTableName(Object domainClass) { return delegate.getDomainClassSqlTableName(domainClass); }
+            @Override public String getDomainClassPrimaryKeySqlColumnName(Object domainClass) { return delegate.getDomainClassPrimaryKeySqlColumnName(domainClass); }
+            @Override public String getSymbolSqlColumnName(Object symbolDomainClass, dev.webfx.stack.orm.expression.Expression symbol) { return delegate.getSymbolSqlColumnName(symbolDomainClass, symbol); }
+            @Override public Object getSymbolForeignDomainClass(Object symbolDomainClass, dev.webfx.stack.orm.expression.Expression symbol, boolean required) { return delegate.getSymbolForeignDomainClass(symbolDomainClass, symbol, required); }
+            @Override public dev.webfx.stack.orm.expression.Expression getDomainClassDefaultForeignFields(Object domainClass) { return delegate.getDomainClassDefaultForeignFields(domainClass); }
+            @Override public void checkFunctionCall(String functionName, boolean modelDefined) {
+                if (!modelDefined && !allowed.test(functionName))
+                    throw new FunctionNotAllowed(functionName);
+            }
+        };
+        try {
+            ExpressionSqlCompiler.compileStatement(statement, getDbmsSqlSyntax(), reader);
+        } catch (FunctionNotAllowed refused) {
+            return refused.functionName;
+        } catch (RuntimeException ignored) {
+            // Does not compile: see the note above.
+        }
+        return null;
+    }
+
+    private static final class FunctionNotAllowed extends RuntimeException {
+        private final String functionName;
+
+        FunctionNotAllowed(String functionName) {
+            super(functionName);
+            this.functionName = functionName;
+        }
+    }
+
     public String translateStatementIfDql(String statementLang, String statementString) {
         if ("DQL".equalsIgnoreCase(statementLang))
             return parseAndCompileStatement(statementString).getSql();

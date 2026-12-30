@@ -61,6 +61,8 @@ public final class ClientReadDenyList {
     private static volatile Set<String> staffOnlyColumns = Collections.emptySet();
     /** "table.column", lower-cased — the staff-only rule WATCHED: reported when a non-staff client reads it. */
     private static volatile Set<String> observedStaffOnlyColumns = Collections.emptySet();
+    /** Function names, as registered: the only ones a client's own statement may call. See allowClientFunctions. */
+    private static volatile Set<String> clientFunctions = Collections.emptySet();
     /** Whether the caller on this thread is staff. Null until the application says: then nobody is. */
     private static volatile BooleanSupplier staffCallerTest;
     /** Bumped on every change, so anything that caches a verdict can tell when it went stale. */
@@ -496,6 +498,47 @@ public final class ClientReadDenyList {
      * where the list says {@code magic_link}. A mismatch here fails OPEN — the secret stays readable — so the
      * comparison is made as forgiving as the names allow.
      */
+    // ── Functions a client may call ────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Lets a client's own statement call these functions. <b>Every other function is refused to a client</b>,
+     * including one registered tomorrow: a function is a name the database runs, and what it reads there is
+     * visible to nothing in this class - no table is named, no column is emitted. So this one is an allow-list,
+     * where everything above is a deny list, and until an application declares it no client may call any
+     * function at all. That breaks every {@code count(...)} on a server that forgot to declare, which is loud;
+     * the other default answers a caller with no session, which is not.
+     *
+     * <p><b>Where that holds:</b> on a server that has declared at least one denied table or column. An
+     * application that declares nothing at all has no client guard, for functions as for columns - the
+     * inspector is skipped while {@link #isEmpty()}, and this list does not change that.
+     *
+     * <p>What belongs here is a function that reads nothing but its own arguments. {@code interpret_brackets}
+     * is the one that does not, and the reason this exists: see {@code ModelDefinedParsing}. A call the domain
+     * model wrote - a field defined over a function - is not judged against this list.
+     *
+     * <p>Names as registered with the DQL parser, exactly: it is case-sensitive and so is this.
+     */
+    public static synchronized void allowClientFunctions(String... functionNames) {
+        Set<String> next = new HashSet<>(clientFunctions);
+        boolean changed = false;
+        for (String name : functionNames)
+            changed |= name != null && next.add(name);
+        if (changed) {
+            clientFunctions = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /** Whether a client's own statement may call this function - see {@link #allowClientFunctions}. */
+    public static boolean isClientFunctionAllowed(String functionName) {
+        return functionName != null && clientFunctions.contains(functionName);
+    }
+
+    /** The declared list, for a check that pins it against what is registered. */
+    public static Set<String> clientFunctions() {
+        return clientFunctions;
+    }
+
     private static String normalise(String name) {
         String n = name.trim().toLowerCase();
         int dot = n.lastIndexOf('.');

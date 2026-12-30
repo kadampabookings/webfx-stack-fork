@@ -14,6 +14,15 @@ public final class CallBuilder extends UnaryExpressionBuilder {
     // (parsed from `funcName(distinct expr)`). Only meaningful for aggregate
     // functions — typically `count(distinct …)`.
     public final boolean distinct;
+    /**
+     * Whether the domain model wrote this call: captured HERE, as the parser reads the text, and not when the
+     * call is built. The two moments differ, and the difference was a hole. A builder is built lazily, and a
+     * client's can be built for the first time inside a model field's parse: a client alias {@code ... as d},
+     * resolved by a field definition that names {@code d}, builds the client's operand while the model's parse
+     * is in force. Asked at build time, that call came out as the model's. A builder is constructed by the
+     * parser action that reads its text, and a model parse reads only the model's text.
+     */
+    private final boolean modelDefined = dev.webfx.stack.orm.expression.terms.function.ModelDefinedParsing.isActive();
 
     public CallBuilder(String functionName) {
         this(functionName, null);
@@ -43,6 +52,6 @@ public final class CallBuilder extends UnaryExpressionBuilder {
 
     @Override
     protected Call newUnaryOperation(Expression operand) {
-        return new Call(functionName, operand, orderBy == null ? null : orderBy.build(), distinct);
+        return new Call(functionName, operand, orderBy == null ? null : orderBy.build(), distinct, modelDefined);
     }
 }

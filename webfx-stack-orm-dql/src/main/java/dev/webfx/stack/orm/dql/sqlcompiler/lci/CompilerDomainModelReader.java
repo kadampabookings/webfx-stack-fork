@@ -63,4 +63,21 @@ public interface CompilerDomainModelReader {
      */
     Expression getDomainClassDefaultForeignFields(Object domainClass);
 
+    /**
+     * Told each time the compiler is about to put a function's name into the SQL, before it does. A reader
+     * that refuses throws, which abandons the compilation as an unknown field does.
+     *
+     * <p>Not a model lookup like the methods above, but it is here for the reason they are checked here: a
+     * reader is what a compilation is given to see the model through, so it is the one object that is both
+     * per-compilation and consulted at every emission. Column names and function names are the two things a
+     * statement can make the database touch.
+     *
+     * <p>Allows everything by default: the server's own statements are not what this guards.
+     *
+     * @param functionName the name as registered (before any translation to its SQL spelling)
+     * @param modelDefined whether the domain model wrote the call, see {@code ModelDefinedParsing}
+     */
+    default void checkFunctionCall(String functionName, boolean modelDefined) {
+    }
+
 }
