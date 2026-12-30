@@ -22,7 +22,7 @@ public final class CallSqlCompiler extends AbstractTermSqlCompiler<Call<?>> {
     public void compileExpressionToSql(Call<?> call, Options o) {
         Expression<?> arg = call.getOperand();
         if (arg instanceof Dot<?> dot) {
-            compileChildExpressionToSql(Dot.dot(dot.getLeft(), new Call(call.getFunctionName(), dot.getRight(), call.getOrderBy(), call.isDistinct()), dot.isOuterJoin(), false), o);
+            compileChildExpressionToSql(Dot.dot(dot.getLeft(), ((Call) call).withOperand(dot.getRight()), dot.isOuterJoin(), false), o);
         } else {
             Function<?> f = call.getFunction();
             if (f instanceof InlineFunction<?> inlineFunction) {
@@ -50,6 +50,11 @@ public final class CallSqlCompiler extends AbstractTermSqlCompiler<Call<?>> {
                 int index = o.build.getContext().getParameters().allocateNamed(parameterName);
                 o.build.addColumnInClause(null, o.build.getDbmsSyntax().generateParameterToken(index), null, null, o.clause, o.separator, false, false, o.generateQueryMapping);
             } else {
+                // The one place a function's NAME goes into the SQL, so the one place to ask whether it may.
+                // The reader decides: the server's own compilations use one that allows everything, a
+                // client's is checked against a declared list unless the model wrote the call.
+                if (o.modelReader != null)
+                    o.modelReader.checkFunctionCall(f.getName(), call.isModelDefined());
                 StringBuilder sb;
                 String name = ExpressionSqlCompiler.toSqlString(f.getName()); // Ex: AbcNames transformed to abc_names
                 if (o.generateQueryMapping) {

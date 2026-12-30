@@ -87,4 +87,18 @@ public final class ClientWriteDenyList {
             n = n.substring(dot + 1);
         return n.replace("\"", "");
     }
+
+    /**
+     * Whether a client's own WRITE may call this function: the list the read path uses, on purpose. A write
+     * reads - it can store what a function returns in a column its sender may read back - so a second list
+     * would be a second place for the first to be forgotten. See {@code ClientReadDenyList.allowClientFunctions}.
+     */
+    public static boolean isClientFunctionAllowed(String functionName) {
+        return dev.webfx.stack.db.query.ClientReadDenyList.isClientFunctionAllowed(functionName);
+    }
+
+    /** The server's log line for a write refused over a function. Here because this module has the console. */
+    public static void reportRefusedFunction(String functionName) {
+        dev.webfx.platform.console.Console.log("🛡 Client write called function " + functionName + " — refused");
+    }
 }

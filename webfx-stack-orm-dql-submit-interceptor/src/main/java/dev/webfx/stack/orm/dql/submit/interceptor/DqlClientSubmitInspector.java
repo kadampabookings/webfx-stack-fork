@@ -80,6 +80,15 @@ final class DqlClientSubmitInspector implements ClientSubmitGuard.Inspector {
             : dataSourceModel.getDomainModel().getClass(statement.getDomainClass());
         if (domainClass == null)
             return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.UNCHECKABLE_REFUSED);
+        // A function the client wrote must be one a client may call - in a value, a where, a subquery. The
+        // field rules below read the LEFT of each assignment; what the right-hand side computes is run by the
+        // database and seen by none of them, so `set street = interpret_brackets(...)` would otherwise copy
+        // another booking's email into a column its writer reads back.
+        String function = dataSourceModel.firstFunctionCallNotAllowed(statement, ClientWriteDenyList::isClientFunctionAllowed);
+        if (function != null) {
+            ClientWriteDenyList.reportRefusedFunction(function); // named for the operator; the client is told nothing
+            return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.DENIED_REFUSED);
+        }
         // A table that is nothing but credentials is closed to every write, deletes included
         if (ClientWriteDenyList.isTableDenied(domainClass.getSqlTableName()))
             return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.DENIED_REFUSED);

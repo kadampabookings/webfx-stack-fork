@@ -190,6 +190,25 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
     }
 
     /**
+     * A function the CLIENT wrote must be on the declared list; one the domain model wrote is not judged.
+     *
+     * <p>Here for the reason the column rules are: the compiler asks this each time it is about to put a
+     * function's name into the SQL, from the one place that does, so a call cannot be phrased past it - in a
+     * select list, a where, an order by, a subquery, a union branch, a CTE or the argument of another function.
+     * Who wrote the call is on the call itself, set when it was parsed ({@code ModelDefinedParsing}), so this
+     * needs no walk of the statement and inherits none of a walk's blind spots.
+     *
+     * <p>Refused in watch mode too - the one rule here that is. A watch describes a statement the enforcing
+     * pass has already let through, and that pass refuses this, so the watch never meets one; and if it ever
+     * did, describing a statement is not worth compiling a call nobody may make.
+     */
+    @Override
+    public void checkFunctionCall(String functionName, boolean modelDefined) {
+        if (!modelDefined && !ClientReadDenyList.isClientFunctionAllowed(functionName))
+            throw new ClientReadDeniedException("function " + functionName, null);
+    }
+
+    /**
      * The table a column belongs to. Taken from the field itself where there is one — a persistent field knows its
      * own class, which is more certain than the class the compiler happens to pass beside it — and from that class
      * otherwise (a primary key, which is not a field).

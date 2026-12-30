@@ -1,5 +1,6 @@
 package dev.webfx.stack.orm.domainmodel;
 
+import dev.webfx.stack.orm.expression.terms.function.ModelDefinedParsing;
 import dev.webfx.stack.orm.expression.Expression;
 import dev.webfx.stack.orm.dql.sqlcompiler.ExpressionSqlCompiler;
 import dev.webfx.stack.orm.expression.terms.Equals;
@@ -128,7 +129,9 @@ public final class DomainField extends Symbol implements HasDomainClass, HasLabe
 
     public Expression getExpression() {
         if (expression == null && expressionDefinition != null)
-            expression = domainClass.parseExpression(expressionDefinition);
+            // Marked as the model's own text, so a function this definition calls is not held to the list of
+            // functions a CLIENT may call. This is the only place that marks - see ModelDefinedParsing.
+            expression = ModelDefinedParsing.parsing(() -> domainClass.parseExpression(expressionDefinition));
         return expression;
     }
 

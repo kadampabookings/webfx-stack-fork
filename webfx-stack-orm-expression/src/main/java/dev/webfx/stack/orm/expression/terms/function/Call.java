@@ -23,6 +23,13 @@ public final class Call<T> extends UnaryExpression<T> {
     // Whether the argument is preceded by the `distinct` keyword.
     // Only meaningful for aggregate functions (mostly `count(distinct …)`).
     private final boolean distinct;
+    /**
+     * Whether the domain model wrote this call (a field's own definition) rather than the statement's sender.
+     * Decided when the call's TEXT was read, by the builder, and handed in - see {@link ModelDefinedParsing},
+     * which says why the difference matters and why false is the default. Read by the SQL compiler where it
+     * emits the name.
+     */
+    private final boolean modelDefined;
 
     public Call(String functionName, Expression<T> argument) {
         this(functionName, argument, null, false);
@@ -33,6 +40,18 @@ public final class Call<T> extends UnaryExpression<T> {
     }
 
     public Call(String functionName, Expression<T> argument, ExpressionArray<T> orderBy, boolean distinct) {
+        this(functionName, argument, orderBy, distinct, false);
+    }
+
+    /**
+     * @param modelDefined whether the domain model wrote this call. Only the parser's builder passes true, and
+     *                     only with what it captured when it READ the call's text. Never
+     *                     {@code ModelDefinedParsing.isActive()} asked here: a call is constructed when it is
+     *                     BUILT, and a client's call can be built for the first time in the middle of a model
+     *                     parse (an alias it defines, resolved by a field definition that names it), which
+     *                     would hand the client's call the model's standing.
+     */
+    public Call(String functionName, Expression<T> argument, ExpressionArray<T> orderBy, boolean distinct, boolean modelDefined) {
         super(argument);
         this.functionName = functionName;
         function = Function.getFunction(functionName);
@@ -40,6 +59,7 @@ public final class Call<T> extends UnaryExpression<T> {
             throw new IllegalArgumentException("Unknown function: " + functionName);
         this.orderBy = orderBy;
         this.distinct = distinct;
+        this.modelDefined = modelDefined;
         /*
         if ("readOnly".equals(functionName))
             label = PropertyNameExpression.getTopRightExpression(argument).getLabel();*/
@@ -51,6 +71,28 @@ public final class Call<T> extends UnaryExpression<T> {
 
     public Function<T> getFunction() {
         return function;
+    }
+
+    public boolean isModelDefined() {
+        return modelDefined;
+    }
+
+    /**
+     * This call over another argument: the rewrite the compiler and {@code Dot} perform when they move a call
+     * inside a path. The result is the SAME call as far as who wrote it goes, whatever is being parsed when the
+     * rewrite happens - a client's call rebuilt during a model parse must not come out as the model's.
+     */
+    public Call<T> withOperand(Expression<T> operand) {
+        return new Call<>(this, operand);
+    }
+
+    private Call(Call<T> origin, Expression<T> operand) {
+        super(operand);
+        this.functionName = origin.functionName;
+        this.function = origin.function;
+        this.orderBy = origin.orderBy;
+        this.distinct = origin.distinct;
+        this.modelDefined = origin.modelDefined;
     }
 
     public ExpressionArray<T> getOrderBy() {
