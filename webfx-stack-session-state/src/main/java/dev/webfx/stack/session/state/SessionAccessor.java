@@ -99,6 +99,45 @@ public final class SessionAccessor {
             Boolean.TRUE.equals(verifiedBackoffice) ? Boolean.TRUE : null, false);
     }
 
+    // ---- Bridge-restricted connections -------------------------------------------------------------------
+
+    private final static String BRIDGE_RESTRICTED_ATTRIBUE_NAME = "bridgeRestricted"; // Server-side, per connection
+    private static java.util.function.Predicate<Object> bridgeRestrictedUserTest;
+
+    /**
+     * The application says which callers may use the bridge for bus calls and nothing else: no publish or
+     * send to any other address, no delivery of a live channel. Generic on purpose: this module does not
+     * know what such a caller is (in Modality, a restricted-read device session, whose every other door is
+     * shut and for whom a back-office live channel would be a way round all of them).
+     */
+    public static void registerBridgeRestrictedUserTest(java.util.function.Predicate<Object> test) {
+        bridgeRestrictedUserTest = test;
+    }
+
+    public static boolean hasBridgeRestrictedUserTest() {
+        return bridgeRestrictedUserTest != null;
+    }
+
+    /**
+     * Records, for the bridge, whether the user this connection's last message proved is one of those. Every
+     * message, like {@link #changeVerifiedBackoffice}, and for the same reason: the frames the bridge judges
+     * carry no state of their own. A test that throws answers RESTRICTED, which is its closed direction.
+     */
+    public static void changeBridgeRestricted(Session session, Object verifiedUserId) {
+        boolean restricted;
+        try {
+            restricted = bridgeRestrictedUserTest != null && verifiedUserId != null
+                         && bridgeRestrictedUserTest.test(verifiedUserId);
+        } catch (RuntimeException e) {
+            restricted = true;
+        }
+        changeSessionAttribute(session, BRIDGE_RESTRICTED_ATTRIBUE_NAME, restricted ? Boolean.TRUE : null, false);
+    }
+
+    public static boolean isBridgeRestricted(Session session) {
+        return session != null && Boolean.TRUE.equals(session.get(BRIDGE_RESTRICTED_ATTRIBUE_NAME));
+    }
+
     public static String getClientVersion(Session session) {
         return session.get(CLIENT_VERSION_ATTRIBUE_NAME);
     }

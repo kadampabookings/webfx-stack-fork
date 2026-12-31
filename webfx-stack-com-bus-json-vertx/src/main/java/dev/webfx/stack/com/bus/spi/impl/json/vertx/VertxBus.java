@@ -155,8 +155,20 @@ final class VertxBus implements Bus {
             String address = raw == null ? null : raw.getString(JsonBusConstants.ADDRESS);
             if (isIncomingMessage)
                 censusInboundLocalEndpoint(address);
+            // A connection the application confines to bus calls (SessionAccessor.registerBridgeRestrictedUserTest)
+            // sends to the bus call entry and nowhere else, and is treated as NOT back office for every live
+            // channel, whatever its token's audience: it neither publishes on one nor is delivered one. Without
+            // this the entry listener's short list would be the only fence, and a registration on a staff
+            // channel walks round it. Its replies and its own pushes are not governed addresses and still arrive.
+            boolean bridgeRestricted = SessionAccessor.isBridgeRestricted(webfxSession);
+            if (bridgeRestricted && isIncomingMessage && !BridgeAddressPolicy.BUS_CALL_ENTRY_ADDRESS.equals(address)) {
+                Console.log("🛡 REFUSED a frame to '" + address + "' from a connection confined to bus calls ("
+                            + SessionAccessor.getUserId(webfxSession) + ")");
+                bridgeEvent.complete(false);
+                return;
+            }
             if (BridgeAddressPolicy.governs(address)) {
-                boolean verifiedBackoffice = SessionAccessor.isVerifiedBackoffice(webfxSession);
+                boolean verifiedBackoffice = !bridgeRestricted && SessionAccessor.isVerifiedBackoffice(webfxSession);
                 if (isIncomingMessage) {
                     BridgeAddressPolicy.PublishDecision decision = BridgeAddressPolicy.publishDecision(address, verifiedBackoffice);
                     if (decision != BridgeAddressPolicy.PublishDecision.ALLOW) {

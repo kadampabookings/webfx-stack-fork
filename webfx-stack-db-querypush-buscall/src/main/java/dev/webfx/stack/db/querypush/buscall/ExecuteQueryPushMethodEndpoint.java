@@ -3,6 +3,7 @@ package dev.webfx.stack.db.querypush.buscall;
 import dev.webfx.platform.async.Future;
 import dev.webfx.stack.com.bus.call.spi.AsyncFunctionBusCallEndpoint;
 import dev.webfx.stack.db.query.ClientQueryGuard;
+import dev.webfx.stack.db.query.ClientReadDenyList;
 import dev.webfx.stack.db.query.ClientScopeToken;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.ServerCallerParameters;
@@ -16,6 +17,11 @@ public final class ExecuteQueryPushMethodEndpoint extends AsyncFunctionBusCallEn
 
     public ExecuteQueryPushMethodEndpoint() {
         super(QueryPushServiceBusAddress.EXECUTE_QUERY_PUSH_METHOD_ADDRESS, arg -> {
+            // A restricted-read caller has no subscriptions, control messages included. The application's
+            // entry policy refuses this address to one already; said again here because a re-fire runs with
+            // no caller on the thread, and a path that is closed twice needs no proof about that.
+            if (ClientReadDenyList.isRestrictedCaller())
+                return Future.failedFuture(ClientQueryGuard.UNCHECKABLE_REFUSED);
             // A subscription is a query the server then re-runs on every relevant change, so it is checked
             // when it is opened — or re-opened with a different statement, which also arrives here. Control
             // messages (pause, resend, close) carry no query and have nothing to check.

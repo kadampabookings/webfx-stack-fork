@@ -248,17 +248,24 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
         // statement a back office may run is not thereby one a member may, once a column is staff-only, so a
         // verdict cached by text alone would hand the back office's "allowed" to the next member who sent it.
         boolean staffCaller = ClientReadDenyList.isStaffCaller();
-        String key = ClientReadDenyList.version() + "|" + compileExpressions + "|" + staffCaller + "|" + statement;
+        // Asked here, on the endpoint thread, and part of the key for the reason staffCaller is: an ordinary
+        // caller's "allowed" must never answer for a restricted-read one who sends the same text.
+        boolean restrictedCaller = ClientReadDenyList.isRestrictedCaller();
+        String key = ClientReadDenyList.version() + "|" + compileExpressions + "|" + staffCaller + "|"
+                     + restrictedCaller + "|" + statement;
         synchronized (allowed) {
             if (allowed.containsKey(key))
                 return null;
         }
         DataSourceModel dataSourceModel = DataSourceModelService.getDataSourceModel(dataSourceId);
         try {
-            compileForClient(dataSourceModel, statement, compileExpressions, staffCaller);
+            compileForClient(dataSourceModel, statement, compileExpressions, staffCaller, restrictedCaller);
         } catch (ClientReadDeniedException denied) {
             // Named here and nowhere else: the operator needs to know what was reached for, the client does not.
-            Console.log("🛡 Client query reached " + denied.getMessage() + " — refused");
+            // A restricted-read refusal is the to-do list of what to review next, so it gets a prefix of its
+            // own that a search can tell from the every-client one.
+            Console.log((restrictedCaller ? "🛡 Restricted-read query reached " : "🛡 Client query reached ")
+                        + denied.getMessage() + " — refused");
             return DENIED_REFUSAL;
         } catch (RuntimeException e) {
             // Not a denial: the statement does not parse or compile. The real compilation would fail the same way,
@@ -330,8 +337,14 @@ final class DqlClientQueryInspector implements ClientQueryGuard.Inspector {
     /** As above, for a caller who is or is not staff — which decides whether a staff-only column passes. */
     static void compileForClient(DataSourceModel dataSourceModel, String statement, boolean compileExpressions,
                                  boolean staffCaller) {
+        compileForClient(dataSourceModel, statement, compileExpressions, staffCaller, false);
+    }
+
+    static void compileForClient(DataSourceModel dataSourceModel, String statement, boolean compileExpressions,
+                                 boolean staffCaller, boolean restrictedCaller) {
         DenyingCompilerDomainModelReader reader =
-            new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), false, staffCaller);
+            new DenyingCompilerDomainModelReader(dataSourceModel.getCompilerDomainModelReader(), false, staffCaller,
+                                                 restrictedCaller);
         DqlStatement<?> parsed = compile(dataSourceModel, statement, compileExpressions, reader);
         // The reader has found a column that may be TESTED but not read. Whether the finding was legitimate is a
         // question about where in the statement it happened, which the reader cannot see and the walk can.

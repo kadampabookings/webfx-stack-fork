@@ -392,7 +392,37 @@ public final class CallerSession {
             clientName = name.trim();
     }
 
+    private static volatile java.util.function.Function<SessionCache.Entry, String> presentationGuard;
+
+    /**
+     * Lets the program built on this module refuse to present a cached session, for it to call once at boot.
+     *
+     * <p>{@link #restore} is the one place a cached token is put on the wire, so a rule asked here is asked
+     * of every command, runner and sweep, including the ones that load their slots themselves. The guard
+     * answers why the session may not be presented, or null when it may. Unset, nothing is refused: the
+     * rule is the program's, because only the program knows whether somebody is sitting at it.
+     */
+    public static void setPresentationGuard(java.util.function.Function<SessionCache.Entry, String> guard) {
+        presentationGuard = guard;
+    }
+
+    /**
+     * The cached session, presented only to end it. Never refused by the guard: signing a session out
+     * takes access away, and a rule about who may USE a session has no reason to keep one alive.
+     */
+    public static CallerSession restoreToSignOut(SessionCache.Entry entry, long timeoutMillis) {
+        return restoreUnguarded(entry, timeoutMillis);
+    }
+
     public static CallerSession restore(SessionCache.Entry entry, long timeoutMillis) {
+        java.util.function.Function<SessionCache.Entry, String> guard = presentationGuard;
+        String problem = guard == null ? null : guard.apply(entry);
+        if (problem != null)
+            throw new IllegalStateException(problem);
+        return restoreUnguarded(entry, timeoutMillis);
+    }
+
+    private static CallerSession restoreUnguarded(SessionCache.Entry entry, long timeoutMillis) {
         ClientSideStateSession.getInstance().changeUserToken(entry.token(), false);
         ClientRuntime.await(AuthenticationService.verifyAuthenticated(), timeoutMillis,
                             "Checking the cached session for " + entry.username());

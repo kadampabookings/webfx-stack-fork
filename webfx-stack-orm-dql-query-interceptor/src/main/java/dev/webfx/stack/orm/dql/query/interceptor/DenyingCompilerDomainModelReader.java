@@ -73,6 +73,7 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
      * A field and not a lookup per column, because this reader has no business knowing about threads.
      */
     private final boolean staffCaller;
+    private final boolean restrictedCaller;
 
     DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate) {
         this(delegate, false, false);
@@ -83,9 +84,32 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
     }
 
     DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate, boolean watchOnly, boolean staffCaller) {
+        this(delegate, watchOnly, staffCaller, false);
+    }
+
+    /**
+     * @param restrictedCaller true for a restricted-read caller (see
+     *                         {@code ClientReadDenyList.registerRestrictedCallerTest}): every table, column and
+     *                         function this statement reaches must be on that caller's lists, and is judged
+     *                         against them BEFORE anything else here. There is no watching counterpart: a
+     *                         watch-only reader ignores this, because a restricted caller is never merely watched.
+     */
+    DenyingCompilerDomainModelReader(CompilerDomainModelReader delegate, boolean watchOnly, boolean staffCaller,
+                                     boolean restrictedCaller) {
         this.delegate = delegate;
         this.watchOnly = watchOnly;
         this.staffCaller = staffCaller;
+        this.restrictedCaller = restrictedCaller && !watchOnly;
+    }
+
+    private void refuseTableOutsideRestrictedList(String table) {
+        if (restrictedCaller && !ClientReadDenyList.isRestrictedTableAllowed(table))
+            throw new ClientReadDeniedException(table + " (not listed for a restricted-read session)", null);
+    }
+
+    private void refuseColumnOutsideRestrictedList(String table, String column) {
+        if (restrictedCaller && !ClientReadDenyList.isRestrictedColumnAllowed(table, column))
+            throw new ClientReadDeniedException(table, column + " (not listed for a restricted-read session)");
     }
 
     /** Flat-watched columns reached, each once. Every one is a read; there is nothing to reconcile. */
@@ -100,6 +124,7 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
     @Override
     public String getDomainClassSqlTableName(Object domainClass) {
         String table = delegate.getDomainClassSqlTableName(domainClass);
+        refuseTableOutsideRestrictedList(table);
         if (!watchOnly && ClientReadDenyList.isTableDenied(table))
             throw new ClientReadDeniedException(table, null);
         return table;
@@ -109,6 +134,7 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
     public String getDomainClassPrimaryKeySqlColumnName(Object domainClass) {
         String column = delegate.getDomainClassPrimaryKeySqlColumnName(domainClass);
         String table = delegate.getDomainClassSqlTableName(domainClass);
+        refuseColumnOutsideRestrictedList(table, column);
         if (watchOnly) {
             // Counted here too, though no token in this system is a primary key. The enforced rule DENIES a
             // capability primary key outright through isColumnDenied above, so a watch that skipped this method
@@ -131,6 +157,7 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
     public String getSymbolSqlColumnName(Object symbolDomainClass, Expression symbol) {
         String column = delegate.getSymbolSqlColumnName(symbolDomainClass, symbol);
         String table = tableOf(symbolDomainClass, symbol);
+        refuseColumnOutsideRestrictedList(table, column);
         if (watchOnly) {
             // Watching: count the watched set, deny nothing — not even a table or column denied outright,
             // which the enforcing pass has already dealt with on its own compilation.
@@ -204,6 +231,9 @@ final class DenyingCompilerDomainModelReader implements CompilerDomainModelReade
      */
     @Override
     public void checkFunctionCall(String functionName, boolean modelDefined) {
+        if (restrictedCaller && !ClientReadDenyList.isRestrictedFunctionAllowed(functionName))
+            throw new ClientReadDeniedException(
+                "function " + functionName + " (not listed for a restricted-read session)", null);
         if (!modelDefined && !ClientReadDenyList.isClientFunctionAllowed(functionName))
             throw new ClientReadDeniedException("function " + functionName, null);
     }
