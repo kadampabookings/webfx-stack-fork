@@ -109,6 +109,9 @@ public final class ServerSideStateSessionSyncer {
                 // token did not verify — applyIdentityToken leaves the attribute null on every such path. Not
                 // stored: it is about this connection, and a new connection proves itself again.
                 SessionAccessor.changeVerifiedBackoffice(serverSession, StateAccessor.getVerifiedBackoffice(clientState));
+                // And whether the user it proved is one the application confines to bus calls (same reason,
+                // same moment: after the token has settled who this is).
+                SessionAccessor.changeBridgeRestricted(serverSession, StateAccessor.getUserId(clientState));
                 return syncFixedServerSessionFromCheckedIncomingClientState(serverSession, clientState, forceStore);
             });
     }

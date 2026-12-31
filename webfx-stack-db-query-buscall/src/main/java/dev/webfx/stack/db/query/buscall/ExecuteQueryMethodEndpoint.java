@@ -3,6 +3,7 @@ package dev.webfx.stack.db.query.buscall;
 import dev.webfx.platform.async.Future;
 import dev.webfx.stack.com.bus.call.spi.AsyncFunctionBusCallEndpoint;
 import dev.webfx.stack.db.query.ClientQueryGuard;
+import dev.webfx.stack.db.query.ClientReadDenyList;
 import dev.webfx.stack.db.query.ClientScopeToken;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.QueryResult;
@@ -29,11 +30,14 @@ public final class ExecuteQueryMethodEndpoint extends AsyncFunctionBusCallEndpoi
             // rides on the argument because a push re-fire has no thread state left to read it from, and it
             // joins the argument's equality so two scopes never share one compiled statement or one
             // subscription.
+            // And whether the caller is a restricted-read one, read on THIS thread for the same reason: it
+            // stamps the argument, and the stamp is what sends the query to the restricted-read connection.
+            boolean restrictedCaller = ClientReadDenyList.isRestrictedCaller();
             QueryArgument resolved;
             try {
                 Object scopeToken = ClientScopeToken.forCaller();
-                QueryArgument scoped = scopeToken == null ? arg
-                    : QueryArgument.builder().copy(arg).setScopeToken(scopeToken).build();
+                QueryArgument scoped = scopeToken == null && !restrictedCaller ? arg
+                    : QueryArgument.builder().copy(arg).setScopeToken(scopeToken).setRestrictedRead(restrictedCaller).build();
                 resolved = ServerCallerParameters.attach(scoped, scopeToken);
             } catch (ClientScopeToken.ScopeUnavailableException | ServerCallerParameters.CallerValueUnavailableException e) {
                 // Two ways one read arrives unanswerable, refused the same way. Either the statement needs a
@@ -45,7 +49,12 @@ public final class ExecuteQueryMethodEndpoint extends AsyncFunctionBusCallEndpoi
                 // it — see CallerReadScope in modality-crm.
                 return Future.failedFuture(e.getMessage());
             }
-            return QueryService.executeQuery(resolved).map(result -> stripMetadataIfRequested(arg, result));
+            String restrictedLabel = restrictedCaller ? ClientReadDenyList.restrictedCallerLabel() : null;
+            return QueryService.executeQuery(resolved).map(result -> {
+                if (restrictedCaller)
+                    ClientReadDenyList.logRestrictedAnswer(restrictedLabel, resolved, result);
+                return stripMetadataIfRequested(arg, result);
+            });
         });
     }
 

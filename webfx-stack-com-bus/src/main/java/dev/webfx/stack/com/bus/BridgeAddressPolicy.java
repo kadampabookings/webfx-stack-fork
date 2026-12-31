@@ -56,6 +56,12 @@ public final class BridgeAddressPolicy {
         BACKOFFICE_DELIVERY.add(address);
     }
 
+    /**
+     * Where every client bus call enters ({@code BusCallService}'s default address, which this module sits
+     * beneath and so cannot reference). The one address a connection confined to bus calls may send to.
+     */
+    public static final String BUS_CALL_ENTRY_ADDRESS = "busCallService";
+
     /** Whether any rule names this address — the bridge's fast path skips everything else. */
     public static boolean governs(String address) {
         return address != null

@@ -4,6 +4,7 @@ import dev.webfx.platform.async.Future;
 import dev.webfx.stack.com.bus.call.spi.AsyncFunctionBusCallEndpoint;
 import dev.webfx.platform.async.Batch;
 import dev.webfx.stack.db.query.ClientQueryGuard;
+import dev.webfx.stack.db.query.ClientReadDenyList;
 import dev.webfx.stack.db.query.ClientScopeToken;
 import dev.webfx.stack.db.query.QueryArgument;
 import dev.webfx.stack.db.query.QueryResult;
@@ -32,9 +33,12 @@ public final class ExecuteQueryBatchMethodEndpoint extends AsyncFunctionBusCallE
                 // One scope for the whole batch: it is a property of the caller, not of a statement.
                 try {
                     Object scopeToken = ClientScopeToken.forCaller();
+                    // One answer for the whole batch, like the scope: it is a property of the caller. It
+                    // stamps every element, which is what sends each to the restricted-read connection.
+                    boolean stampRestricted = ClientReadDenyList.isRestrictedCaller();
                     for (int i = 0; i < args.length; i++) {
-                        QueryArgument scoped = scopeToken == null ? args[i]
-                            : QueryArgument.builder().copy(args[i]).setScopeToken(scopeToken).build();
+                        QueryArgument scoped = scopeToken == null && !stampRestricted ? args[i]
+                            : QueryArgument.builder().copy(args[i]).setScopeToken(scopeToken).setRestrictedRead(stampRestricted).build();
                         args[i] = ServerCallerParameters.attach(scoped, scopeToken);
                     }
                 } catch (ClientScopeToken.ScopeUnavailableException | ServerCallerParameters.CallerValueUnavailableException e) {
@@ -46,7 +50,19 @@ public final class ExecuteQueryBatchMethodEndpoint extends AsyncFunctionBusCallE
                     return Future.failedFuture(e.getMessage());
                 }
             }
-            return QueryService.executeQueryBatch(batch);
+            // Read on THIS thread: by the time the results arrive the caller is no longer on it.
+            boolean restrictedCaller = batch != null && batch.getArray() != null && ClientReadDenyList.isRestrictedCaller();
+            if (!restrictedCaller)
+                return QueryService.executeQueryBatch(batch);
+            String restrictedLabel = ClientReadDenyList.restrictedCallerLabel();
+            QueryArgument[] answered = batch.getArray();
+            return QueryService.executeQueryBatch(batch).map(results -> {
+                QueryResult[] array = results == null ? null : results.getArray();
+                for (int i = 0; i < answered.length; i++)
+                    ClientReadDenyList.logRestrictedAnswer(restrictedLabel, answered[i],
+                                                           array != null && i < array.length ? array[i] : null);
+                return results;
+            });
         });
     }
 }

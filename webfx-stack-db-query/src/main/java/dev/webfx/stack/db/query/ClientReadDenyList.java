@@ -1,5 +1,7 @@
 package dev.webfx.stack.db.query;
 
+import dev.webfx.platform.console.Console;
+
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -537,6 +539,235 @@ public final class ClientReadDenyList {
     /** The declared list, for a check that pins it against what is registered. */
     public static Set<String> clientFunctions() {
         return clientFunctions;
+    }
+
+    // ── Restricted-read callers ────────────────────────────────────────────────────────────────────────────
+
+    private static volatile BooleanSupplier restrictedCallerTest;
+    private static volatile Set<String> restrictedTables = Collections.emptySet();
+    private static volatile Set<String> restrictedColumns = Collections.emptySet();
+    private static volatile Set<String> restrictedFunctions = Collections.emptySet();
+
+    /**
+     * Tells this list which caller is a <b>restricted-read</b> one: a session whose answers leave the
+     * organisation, and which may therefore reach only what has been listed for it. Asked on the endpoint
+     * thread, as {@link #registerStaffCallerTest} is, and registered by the application for the same reason.
+     *
+     * <p>Everything else in this class subtracts from what a client may read. This adds nothing either: a
+     * restricted caller is first held to the three lists below, and then to every rule above as well.
+     *
+     * <h3>The two directions it can be wrong in</h3>
+     *
+     * <p><b>No test registered: nobody is restricted.</b> That would be the open direction if such a session
+     * could exist, so the application must not mint one until {@link #isRestrictedReadReady()} answers true.
+     * <b>A test that throws: the caller IS restricted.</b> The staff test answers "not staff" when it throws,
+     * which is its closed direction; this one's closed direction is the opposite answer, and an ordinary
+     * caller refused by a broken test is loud where a restricted caller let through is silent.
+     */
+    public static void registerRestrictedCallerTest(BooleanSupplier test) {
+        restrictedCallerTest = test;
+        version++;
+    }
+
+    /** Whether the client on this thread is a restricted-read caller - see {@link #registerRestrictedCallerTest}. */
+    public static boolean isRestrictedCaller() {
+        BooleanSupplier test = restrictedCallerTest;
+        if (test == null)
+            return false;
+        try {
+            return test.getAsBoolean();
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    /**
+     * Lets a restricted-read caller reach this table at all. A table not listed is refused whole - named in a
+     * {@code from}, joined to, counted, or reached through a foreign field - whatever its columns say.
+     */
+    public static synchronized void allowRestrictedTable(String sqlTableName) {
+        Set<String> next = new HashSet<>(restrictedTables);
+        if (next.add(normalise(sqlTableName))) {
+            restrictedTables = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /**
+     * Lets a restricted-read caller reach this column, its table being listed too. <b>A column is named or it
+     * is refused</b>: there is no whole-table form, so a column a migration adds tomorrow is refused until
+     * somebody lists it. That includes the primary key and every foreign key.
+     */
+    public static synchronized void allowRestrictedColumn(String sqlTableName, String sqlColumnName) {
+        Set<String> next = new HashSet<>(restrictedColumns);
+        if (next.add(normalise(sqlTableName) + "." + normalise(sqlColumnName))) {
+            restrictedColumns = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    /**
+     * The functions a restricted-read caller's statement may reach, <b>whoever wrote the call</b>. For an
+     * ordinary client a call the domain model wrote is not judged (see {@link #allowClientFunctions}): the row
+     * rule limits which row it is applied to. For this caller the row is not the issue, the function's output
+     * is, so a model field defined over a function off this list is refused with it.
+     */
+    public static synchronized void allowRestrictedFunctions(String... functionNames) {
+        Set<String> next = new HashSet<>(restrictedFunctions);
+        boolean changed = false;
+        for (String name : functionNames)
+            changed |= name != null && next.add(name);
+        if (changed) {
+            restrictedFunctions = Collections.unmodifiableSet(next);
+            version++;
+        }
+    }
+
+    public static boolean isRestrictedTableAllowed(String sqlTableName) {
+        return sqlTableName != null && restrictedTables.contains(normalise(sqlTableName));
+    }
+
+    public static boolean isRestrictedColumnAllowed(String sqlTableName, String sqlColumnName) {
+        return sqlTableName != null && sqlColumnName != null
+               && restrictedTables.contains(normalise(sqlTableName))
+               && restrictedColumns.contains(normalise(sqlTableName) + "." + normalise(sqlColumnName));
+    }
+
+    public static boolean isRestrictedFunctionAllowed(String functionName) {
+        return functionName != null && restrictedFunctions.contains(functionName);
+    }
+
+    /**
+     * Whether a restricted-read session may be minted: the test is registered, the three lists are declared,
+     * and this class is enforcing at all (the inspector is skipped while {@link #isEmpty()}). The application
+     * asks this before it mints one, so a server that booted without the declaration refuses the session
+     * instead of handing out an ordinary one under a restricted name.
+     */
+    public static boolean isRestrictedReadReady() {
+        return restrictedCallerTest != null && !isEmpty()
+               && !restrictedTables.isEmpty() && !restrictedColumns.isEmpty() && !restrictedFunctions.isEmpty()
+               && holds(PREREQUISITE_ENDPOINT_LIST) && holds(PREREQUISITE_DATABASE_ROLE)
+               && holds(PREREQUISITE_BRIDGE) && everyOtherPrerequisiteHolds();
+    }
+
+    /**
+     * The two controls this class cannot see and a restricted-read session still depends on. Each is named
+     * here, and {@link #isRestrictedReadReady()} answers false until ALL have been registered and answer
+     * true: a control nobody registered is a control that is absent, not one that is assumed.
+     *
+     * <ul>
+     *   <li>{@link #PREREQUISITE_ENDPOINT_LIST}: something refuses such a session every endpoint but the ones
+     *       listed for it. An endpoint queries as the server and never meets this class.</li>
+     *   <li>{@link #PREREQUISITE_DATABASE_ROLE}: such a session's queries run on a connection whose database
+     *       role can read only the listed columns, so what this class misses the database still refuses.</li>
+     * </ul>
+     */
+    public static final String PREREQUISITE_ENDPOINT_LIST = "endpoint-list";
+    public static final String PREREQUISITE_DATABASE_ROLE = "database-role";
+    /**
+     * The websocket bridge confines such a session's connection to bus calls: it can neither publish to nor
+     * be delivered a live channel, which never pass the endpoint list (found by the security review of
+     * 2026-12-31: a registration on a back-office channel walked round every other control).
+     */
+    public static final String PREREQUISITE_BRIDGE = "bridge";
+
+    private static final java.util.Map<String, BooleanSupplier> restrictedPrerequisites =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static void registerRestrictedReadPrerequisite(String name, BooleanSupplier holds) {
+        restrictedPrerequisites.put(name, holds);
+    }
+
+    private static boolean holds(String prerequisite) {
+        BooleanSupplier test = restrictedPrerequisites.get(prerequisite);
+        try {
+            return test != null && test.getAsBoolean();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Whatever else the application registered must hold too: a prerequisite is never optional once named. */
+    private static boolean everyOtherPrerequisiteHolds() {
+        for (String name : restrictedPrerequisites.keySet())
+            if (!holds(name))
+                return false;
+        return true;
+    }
+
+    /** Which parts of {@link #isRestrictedReadReady()} do not hold, for a log line or a check. Empty when ready. */
+    public static String restrictedReadNotReadyBecause() {
+        StringBuilder why = new StringBuilder();
+        if (restrictedCallerTest == null) why.append(" no caller test;");
+        if (isEmpty()) why.append(" no deny list;");
+        if (restrictedTables.isEmpty()) why.append(" no table listed;");
+        if (restrictedColumns.isEmpty()) why.append(" no column listed;");
+        if (restrictedFunctions.isEmpty()) why.append(" no function listed;");
+        if (!holds(PREREQUISITE_ENDPOINT_LIST)) why.append(" endpoint list not enforcing;");
+        if (!holds(PREREQUISITE_DATABASE_ROLE)) why.append(" database role not configured;");
+        if (!holds(PREREQUISITE_BRIDGE)) why.append(" bridge not confining;");
+        for (String name : restrictedPrerequisites.keySet())
+            if (!holds(name) && !name.equals(PREREQUISITE_ENDPOINT_LIST) && !name.equals(PREREQUISITE_DATABASE_ROLE)
+                && !name.equals(PREREQUISITE_BRIDGE))
+                why.append(' ').append(name).append(" does not hold;");
+        return why.toString().trim();
+    }
+
+    private static volatile java.util.function.Supplier<String> restrictedCallerLabel;
+
+    /**
+     * How the application names a restricted-read caller in the answer log: asked on the endpoint thread,
+     * like the test. Whatever it answers is written to the log as given, so it should name the session and
+     * who approved it and nothing else.
+     */
+    public static void registerRestrictedCallerLabel(java.util.function.Supplier<String> label) {
+        restrictedCallerLabel = label;
+    }
+
+    /** The label for the restricted-read caller on this thread; never null, never throws. */
+    public static String restrictedCallerLabel() {
+        java.util.function.Supplier<String> label = restrictedCallerLabel;
+        try {
+            String answer = label == null ? null : label.get();
+            return answer == null ? "(unnamed)" : answer;
+        } catch (Throwable e) {
+            return "(unnamed)";
+        }
+    }
+
+    /** The prefix of every line {@link #logRestrictedAnswer} writes: what a log search for them looks for. */
+    public static final String RESTRICTED_ANSWER_LOG_PREFIX = "📤 Restricted-read answered: ";
+
+    /**
+     * Records one statement a restricted-read caller was ANSWERED: the record of what left the organisation,
+     * and the only way to size the damage if a listed column turns out wrong. The statement and its
+     * parameters as sent, not masked - masked, the line could not say which rows went.
+     *
+     * <p><b>This line is itself data held outside the database</b>: parameters can be ids. It goes where the
+     * server's log goes and is kept as long as that log is; whoever configures the log's retention is
+     * configuring this record's.
+     */
+    public static void logRestrictedAnswer(String callerLabel, QueryArgument argument, QueryResult result) {
+        try {
+            Console.log(RESTRICTED_ANSWER_LOG_PREFIX + "caller=[" + callerLabel + "] rows="
+                        + (result == null ? 0 : result.getRowCount()) + " statement=[" + argument.getStatement()
+                        + "] parameters=" + java.util.Arrays.toString(argument.getParameters()));
+        } catch (Throwable e) {
+            Console.log("⚠️ " + RESTRICTED_ANSWER_LOG_PREFIX + "COULD NOT BE WRITTEN for [" + callerLabel + "]: " + e);
+        }
+    }
+
+    /** The declared lists, for a check that pins them. */
+    public static Set<String> restrictedTables() {
+        return restrictedTables;
+    }
+
+    public static Set<String> restrictedColumns() {
+        return restrictedColumns;
+    }
+
+    public static Set<String> restrictedFunctions() {
+        return restrictedFunctions;
     }
 
     private static String normalise(String name) {

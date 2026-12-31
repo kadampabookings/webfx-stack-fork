@@ -8,6 +8,7 @@ import dev.webfx.platform.shutdown.Shutdown;
 import dev.webfx.platform.util.Arrays;
 import dev.webfx.platform.util.vertx.VertxInstance;
 import dev.webfx.stack.db.datasource.ConnectionDetails;
+import dev.webfx.stack.db.datasource.RestrictedReadConnection;
 import dev.webfx.stack.db.datasource.DatabaseSslMode;
 import dev.webfx.stack.db.datasource.LocalDataSource;
 import dev.webfx.stack.db.query.QueryArgument;
@@ -57,6 +58,10 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
 
     private final AsyncQueue asyncQueue;
     private final Pool pool;
+    // The second pool, for queries stamped restricted-read. Built on first use from RestrictedReadConnection
+    // and never from this data source's own details. See restrictedReadPool().
+    private volatile Pool restrictedReadPool;
+    private static final int RESTRICTED_READ_POOL_SIZE = 2;
     private final SqlExecutionMonitor.Kind monitorKind; // READ for queries, WRITE for submits
 
     public VertxLocalPostgresQuerySubmitServiceProvider(LocalDataSource localDataSource, boolean submit) {
@@ -110,7 +115,25 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
         CallerFacts caller = callerFacts(runId);
         // shedWhenBusy => the queue rejects fast ("ServerBusy" error) instead of queueing when at
         // capacity — the caller marked this query as an optional revalidation with a cached fallback.
-        return asyncQueue.addAsyncOperation(argument, argument.getPriority(), coalescingKey(argument, runId), arg -> executeQueryNow(arg, caller), argument.isShedWhenBusy());
+        // A restricted-read query waits behind its OWN kind only: queued with everybody else it would hold
+        // the main queue's slots while waiting for one of its two connections, and stall ordinary reads
+        // with the main pool idle.
+        AsyncQueue queue = argument.isRestrictedRead() ? restrictedReadQueue() : asyncQueue;
+        return queue.addAsyncOperation(argument, argument.getPriority(), coalescingKey(argument, runId), arg -> executeQueryNow(arg, caller), argument.isShedWhenBusy());
+    }
+
+    private volatile AsyncQueue restrictedReadQueue;
+
+    private AsyncQueue restrictedReadQueue() {
+        AsyncQueue existing = restrictedReadQueue;
+        if (existing != null)
+            return existing;
+        synchronized (this) {
+            if (restrictedReadQueue == null)
+                restrictedReadQueue = new AsyncQueue(RESTRICTED_READ_POOL_SIZE, "POSTGRES-RESTRICTED-READ")
+                    .setExecutionTimeout(SQL_OPERATION_TIMEOUT_MILLIS);
+            return restrictedReadQueue;
+        }
     }
 
     /**
@@ -167,10 +190,58 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
         return arr != null && arr.length > 0 ? arr[0].getStatement() : null;
     }
 
+    /**
+     * The pool a query stamped restricted-read runs on: a login as the restricted-read database role. Null
+     * when the application registered no such login, and a null here is a REFUSAL at the caller, never the
+     * main pool - the whole purpose of the role is that what the read gate misses the database still refuses.
+     *
+     * <p>Small on purpose: these are one caller's one-shot reads, and a heavy one must queue behind itself
+     * rather than take connections from the application.
+     */
+    private Pool restrictedReadPool() {
+        Pool existing = restrictedReadPool;
+        if (existing != null)
+            return existing;
+        synchronized (this) {
+            if (restrictedReadPool != null)
+                return restrictedReadPool;
+            ConnectionDetails cd = RestrictedReadConnection.details();
+            if (cd == null)
+                return null;
+            PgConnectOptions connectOptions = new PgConnectOptions()
+                .setPort(cd.getPort())
+                .setHost(cd.getHost())
+                .setDatabase(cd.getDatabaseName())
+                .setUser(cd.getUsername())
+                .setPassword(cd.getPassword());
+            applySsl(connectOptions, cd);
+            log("Creating the restricted-read pool (TLS: " + describeSsl(cd) + ")");
+            Pool created = PgBuilder.pool()
+                .with(new PoolOptions().setMaxSize(RESTRICTED_READ_POOL_SIZE)
+                          .setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.MINUTES))
+                .connectingTo(connectOptions)
+                .using(VertxInstance.getVertx())
+                .build();
+            Shutdown.addShutdownHook(e -> created.close());
+            restrictedReadPool = created;
+            return created;
+        }
+    }
+
+    static final String RESTRICTED_READ_UNAVAILABLE =
+        "This read must run on the restricted-read connection, and this server has none";
+
     private Future<QueryResult> executeQueryNow(QueryArgument argument, CallerFacts caller) {
         long t0 = System.currentTimeMillis();
         long t0n = System.nanoTime();
-        return toWebfxFuture(withConnection(pool, connection -> executeConnectionQuery(connection, argument, caller)))
+        // Chosen from the ARGUMENT, not from the thread: this may run later and elsewhere (a queued
+        // operation), where there is no caller left to ask.
+        Pool chosen = argument.isRestrictedRead() ? restrictedReadPool() : pool;
+        if (chosen == null) {
+            log("⛔️ Refused a restricted-read query: no restricted-read connection is registered");
+            return Future.failedFuture(RESTRICTED_READ_UNAVAILABLE);
+        }
+        return toWebfxFuture(withConnection(chosen, connection -> executeConnectionQuery(connection, argument, caller)))
             .onFailure(e -> log("⛔️ ERROR with executeQuery(" + argument + "): " + e.getMessage()))
             .onSuccess(x -> { // Just for time report
                 if (LOG_TIMINGS) {
@@ -197,6 +268,12 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
     private Future<Batch<QueryResult>> executeQueryBatchNow(Batch<QueryArgument> batch, CallerFacts caller) {
         long t0 = System.currentTimeMillis();
         long t0n = System.nanoTime();
+        // This path shares ONE connection of the main pool between the elements, so it cannot serve a
+        // restricted-read one. Refused, not rerouted: QueryService runs a batch as separate queries today
+        // (the DQL interceptor wraps this provider), so nothing legitimate arrives here stamped.
+        for (QueryArgument element : batch.getArray())
+            if (element != null && element.isRestrictedRead())
+                return Future.failedFuture(RESTRICTED_READ_UNAVAILABLE);
         return toWebfxFuture(withConnection(pool, connection ->
             toVertxFuture(batch.executeSerial(QueryResult[]::new, arg ->
                 toWebfxFuture(executeConnectionQuery(connection, arg, caller))))
@@ -303,6 +380,10 @@ public class VertxLocalPostgresQuerySubmitServiceProvider implements QueryServic
     private void maybeAnalyzeQuery(QueryArgument argument, CallerFacts caller) {
         SqlAnalyzeRegistry sqlRegistry = SqlAnalyzeRegistry.get();
         DqlAnalyzeRegistry dqlRegistry = DqlAnalyzeRegistry.get();
+        // Never for a restricted-read query: the analysis runs on the main pool, as the main role, and such
+        // a statement runs as its own role or not at all.
+        if (argument.isRestrictedRead())
+            return;
         boolean sqlArmed = sqlRegistry.hasArmed(), dqlArmed = dqlRegistry.hasArmed();
         if (!sqlArmed && !dqlArmed) // hot-path guard: two volatile reads when nothing is armed
             return;

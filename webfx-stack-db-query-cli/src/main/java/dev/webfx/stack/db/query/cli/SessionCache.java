@@ -145,8 +145,18 @@ public final class SessionCache {
      */
     private static final String EXPIRED_AT_KEY = "expiredAt";
 
+    /**
+     * Whether the server said this session is a restricted-read one, written only when it did.
+     *
+     * <p>A NOTE FOR THE TOOL, NOT A CONTROL. The server holds such a session to its short list whatever
+     * this file says; the field exists so a command can tell the one kind of session an unattended run
+     * may present to a host that is neither staging nor local from every other kind. Absent means no,
+     * which is the safe reading of a file written before the field existed.
+     */
+    private static final String RESTRICTED_READ_KEY = "restrictedRead";
+
     private static final String[] ENTRY_KEYS =
-        {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY};
+        {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY, RESTRICTED_READ_KEY};
 
     /**
      * Every field a slot may carry, which is what {@link #write} emits and {@link #clear(String)} removes.
@@ -157,7 +167,7 @@ public final class SessionCache {
      * behind, so a forgotten slot would come back as a nameless ghost in the picker.
      */
     private static final String[] SLOT_KEYS =
-        {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY, EXPIRED_AT_KEY};
+        {TOKEN_KEY, USERNAME_KEY, AUDIENCE_KEY, SERVER_KEY, STORED_AT_KEY, RESTRICTED_READ_KEY, EXPIRED_AT_KEY};
 
     /** Names which slot the one-shot commands present. A slot's own keys are {@code <slot>.token} and so on. */
     private static final String CURRENT_KEY = "current";
@@ -166,12 +176,25 @@ public final class SessionCache {
      * A cached session. {@code token} is the secret; everything else is there so a run can refuse a cache that
      * belongs to a different caller, audience or server rather than silently probing as somebody else.
      */
-    public record Entry(String token, String username, Audience audience, String server, long storedAtMillis) {
+    public record Entry(String token, String username, Audience audience, String server, long storedAtMillis,
+                        boolean restrictedRead) {
+
+        /** An ordinary session: every way in but a restricted-read device login makes one of these. */
+        public Entry(String token, String username, Audience audience, String server, long storedAtMillis) {
+            this(token, username, audience, server, storedAtMillis, false);
+        }
+
+        /** The same session, recorded as the restricted-read one the server's principal said it is. */
+        public Entry asRestrictedRead() {
+            return new Entry(token, username, audience, server, storedAtMillis, true);
+        }
+
         /** Redacted, because this record is the kind of thing that ends up in a log line by accident. */
         @Override
         public String toString() {
             return "SessionCache.Entry[username=" + username + ", audience=" + (audience == null ? null : audience.optionValue())
-                   + ", server=" + server + ", storedAt=" + storedAtMillis + ", token=***]";
+                   + ", server=" + server + ", storedAt=" + storedAtMillis
+                   + ", restrictedRead=" + restrictedRead + ", token=***]";
         }
     }
 
@@ -572,6 +595,9 @@ public final class SessionCache {
         put(properties, slot, AUDIENCE_KEY, entry.audience() == null ? null : entry.audience().optionValue());
         put(properties, slot, SERVER_KEY, entry.server());
         put(properties, slot, STORED_AT_KEY, String.valueOf(entry.storedAtMillis()));
+        // Removed when false, so a slot that held a restricted-read session never lends the mark to the
+        // ordinary one signed in over it.
+        put(properties, slot, RESTRICTED_READ_KEY, entry.restrictedRead() ? "true" : null);
         // A slot that was remembered is live again, so the marker goes. Left behind it would say a token
         // had been dropped from a slot that is holding one, which is the kind of contradiction a later
         // reader resolves by guessing.
@@ -762,7 +788,8 @@ public final class SessionCache {
                          properties.getProperty(slot + "." + USERNAME_KEY),
                          Audience.ofOptionValue(properties.getProperty(slot + "." + AUDIENCE_KEY)),
                          properties.getProperty(slot + "." + SERVER_KEY),
-                         storedAt);
+                         storedAt,
+                         "true".equals(properties.getProperty(slot + "." + RESTRICTED_READ_KEY)));
     }
 
     /**

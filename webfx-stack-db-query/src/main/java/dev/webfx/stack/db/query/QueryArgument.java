@@ -54,6 +54,18 @@ public final class QueryArgument {
      * a token name one of a fixed set is what keeps that true.
      */
     private final transient Object scopeToken;
+    /**
+     * True when this read was sent by a restricted-read caller (see
+     * {@code ClientReadDenyList.registerRestrictedCallerTest}), which makes the database provider run it on
+     * the restricted-read connection - a database role that can read only the listed columns - or not at all.
+     *
+     * <p>Server-side only, like {@link #scopeToken} and for the same reasons: stamped by the endpoint that
+     * received the client's query, never serialised, so a client can neither set it nor clear it; and part of
+     * equality, so a restricted read never shares a subscription or a cached result with an ordinary one.
+     * It rides on the argument because the provider may run the query later and on another thread, where the
+     * caller is no longer there to ask.
+     */
+    private final transient boolean restrictedRead;
     private final boolean shedWhenBusy; // when true, the server rejects this query fast (instead of queueing) if its executor is at capacity — for optional revalidations whose caller holds a cached fallback
 
     public QueryArgument(QueryArgument originalArgument, Object dataSourceId, DataScope dataScope, String language, String statement, Object[] parameters, String[] parameterNames) {
@@ -77,6 +89,11 @@ public final class QueryArgument {
     }
 
     public QueryArgument(QueryArgument originalArgument, Object dataSourceId, DataScope dataScope, String language, String statement, Object[] parameters, String[] parameterNames, boolean sendMetadata, boolean hasDqlRuntime, int priority, int callId, int callSeq, boolean shedWhenBusy, Object scopeToken) {
+        this(originalArgument, dataSourceId, dataScope, language, statement, parameters, parameterNames, sendMetadata, hasDqlRuntime, priority, callId, callSeq, shedWhenBusy, scopeToken, false);
+    }
+
+    public QueryArgument(QueryArgument originalArgument, Object dataSourceId, DataScope dataScope, String language, String statement, Object[] parameters, String[] parameterNames, boolean sendMetadata, boolean hasDqlRuntime, int priority, int callId, int callSeq, boolean shedWhenBusy, Object scopeToken, boolean restrictedRead) {
+        this.restrictedRead = restrictedRead;
         this.scopeToken = scopeToken;
         this.originalArgument = originalArgument;
         this.dataSourceId = dataSourceId;
@@ -96,6 +113,11 @@ public final class QueryArgument {
     /** The data scope this compiles under, or null for an unscoped read. Never crosses the wire. */
     public Object getScopeToken() {
         return scopeToken;
+    }
+
+    /** Whether this read must run on the restricted-read connection. Never crosses the wire. */
+    public boolean isRestrictedRead() {
+        return restrictedRead;
     }
 
     public QueryArgument getOriginalArgument() {
@@ -178,6 +200,7 @@ public final class QueryArgument {
         // Before the cheap field comparisons: two scopes compile the same statement differently, so a shared
         // subscription between them would serve one caller's rows to the other.
         if (!Objects.equals(scopeToken, that.scopeToken)) return false;
+        if (restrictedRead != that.restrictedRead) return false;
         if (!Objects.equals(dataSourceId, that.dataSourceId)) return false;
         if (!Objects.equals(language, that.language)) return false;
         if (!Objects.equals(statement, that.statement)) return false;
@@ -202,6 +225,7 @@ public final class QueryArgument {
     @Override
     public int hashCode() {
         int result = scopeToken != null ? scopeToken.hashCode() : 0;
+        result = 31 * result + (restrictedRead ? 1 : 0);
         result = 31 * result + dataSourceId.hashCode();
         result = 31 * result + (language != null ? language.hashCode() : 0);
         result = 31 * result + (statement != null ? statement.hashCode() : 0);

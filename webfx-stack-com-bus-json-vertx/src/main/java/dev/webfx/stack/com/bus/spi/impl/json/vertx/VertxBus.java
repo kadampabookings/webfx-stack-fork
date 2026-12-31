@@ -70,6 +70,8 @@ final class VertxBus implements Bus {
     // server it was watching.
     private final Set<String> reportedInboundLocalEndpoints = ConcurrentHashMap.newKeySet();
     private final ConversationRegistry conversationRegistry = new ConversationRegistry();
+    // What each connection has been asked to answer (see BridgeAwaitedReplies). Removed with the conversation.
+    private final java.util.Map<String, dev.webfx.stack.com.bus.BridgeAwaitedReplies> awaitedReplies = new ConcurrentHashMap<>();
 
     VertxBus(EventBus eventBus) {
         this.eventBus = eventBus;
@@ -112,6 +114,7 @@ final class VertxBus implements Bus {
             // RoutingContext, and the web session. One per websocket connection ever made, so every reload,
             // deploy and mobile reconnect adds one.
             socket.close();
+            awaitedReplies.remove(conversationId);
             IsolatedSession removedSession = conversationRegistry.removeIsolatedSession(conversationId);
             // Null if this socket never had a session (or this is a second SOCKET_CLOSED). Nothing to remove
             // then - but it must not throw, because an exception here would escape before complete() below.
@@ -155,8 +158,37 @@ final class VertxBus implements Bus {
             String address = raw == null ? null : raw.getString(JsonBusConstants.ADDRESS);
             if (isIncomingMessage)
                 censusInboundLocalEndpoint(address);
+            // A connection the application confines to bus calls (SessionAccessor.registerBridgeRestrictedUserTest)
+            // sends to the bus call entry and nowhere else, and is treated as NOT back office for every live
+            // channel, whatever its token's audience: it neither publishes on one nor is delivered one. Without
+            // this the entry listener's short list would be the only fence, and a registration on a staff
+            // channel walks round it. Its replies and its own pushes are not governed addresses and still arrive.
+            //
+            // Two more frames pass, because without them the server's own conversation with the client breaks:
+            // the client's state ping (answered with nothing but the state), and the answer to a message the
+            // server itself sent this connection, such as the acknowledgement of a push. The second is
+            // recognised by the reply address the server handed out, per connection and once.
+            boolean bridgeRestricted = SessionAccessor.isBridgeRestricted(webfxSession);
+            boolean awaitedReply = false;
+            if (isOutgoingMessage) {
+                String replyAddress = raw == null ? null : raw.getString(JsonBusConstants.REPLY_ADDRESS);
+                if (replyAddress != null)
+                    awaitedReplies.computeIfAbsent(conversationId, id -> new dev.webfx.stack.com.bus.BridgeAwaitedReplies())
+                        .asked(replyAddress);
+            } else {
+                dev.webfx.stack.com.bus.BridgeAwaitedReplies awaited = awaitedReplies.get(conversationId);
+                awaitedReply = awaited != null && awaited.answers(address);
+            }
+            if (bridgeRestricted && isIncomingMessage && !awaitedReply
+                && !BridgeAddressPolicy.BUS_CALL_ENTRY_ADDRESS.equals(address)
+                && !JsonBusConstants.PING_STATE_ADDRESS.equals(address)) {
+                Console.log("🛡 REFUSED a frame to '" + address + "' from a connection confined to bus calls ("
+                            + SessionAccessor.getUserId(webfxSession) + ")");
+                bridgeEvent.complete(false);
+                return;
+            }
             if (BridgeAddressPolicy.governs(address)) {
-                boolean verifiedBackoffice = SessionAccessor.isVerifiedBackoffice(webfxSession);
+                boolean verifiedBackoffice = !bridgeRestricted && SessionAccessor.isVerifiedBackoffice(webfxSession);
                 if (isIncomingMessage) {
                     BridgeAddressPolicy.PublishDecision decision = BridgeAddressPolicy.publishDecision(address, verifiedBackoffice);
                     if (decision != BridgeAddressPolicy.PublishDecision.ALLOW) {

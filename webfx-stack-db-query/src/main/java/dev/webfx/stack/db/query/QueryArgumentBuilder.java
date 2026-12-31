@@ -21,6 +21,7 @@ public final class QueryArgumentBuilder {
     private int callSeq;
     private boolean shedWhenBusy;
     private Object scopeToken;
+    private boolean restrictedRead;
 
     public QueryArgumentBuilder setOriginalArgument(QueryArgument originalArgument) {
         this.originalArgument = originalArgument;
@@ -96,8 +97,17 @@ public final class QueryArgumentBuilder {
         return this;
     }
 
+    /** Server-side only: see {@link QueryArgument#isRestrictedRead()}. */
+    public QueryArgumentBuilder setRestrictedRead(boolean restrictedRead) {
+        this.restrictedRead = restrictedRead;
+        return this;
+    }
+
     public QueryArgumentBuilder copy(QueryArgument argument) {
         return setScopeToken(argument.getScopeToken())
+            // Carried by every copy, or the interceptor's rewrite of a client statement would hand the
+            // provider an ordinary argument and the query would run on the main connection.
+            .setRestrictedRead(argument.isRestrictedRead())
             .setOriginalArgument(argument)
             .setDataSourceId(argument.getDataSourceId())
             .setDataScope(argument.getDataScope())
@@ -115,6 +125,6 @@ public final class QueryArgumentBuilder {
     }
 
     public QueryArgument build() {
-        return new QueryArgument(originalArgument, dataSourceId, dataScope, language, statement, parameters, parameterNames, sendMetadata, hasDqlRuntime, priority, callId, callSeq, shedWhenBusy, scopeToken);
+        return new QueryArgument(originalArgument, dataSourceId, dataScope, language, statement, parameters, parameterNames, sendMetadata, hasDqlRuntime, priority, callId, callSeq, shedWhenBusy, scopeToken, restrictedRead);
     }
 }
