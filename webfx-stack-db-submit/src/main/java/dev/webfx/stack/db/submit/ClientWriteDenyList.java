@@ -101,4 +101,22 @@ public final class ClientWriteDenyList {
     public static void reportRefusedFunction(String functionName) {
         dev.webfx.platform.console.Console.log("🛡 Client write called function " + functionName + " — refused");
     }
+
+    /**
+     * Whether a client's write may not TEST this column in its condition, because this caller may not read it: the
+     * read path's own list, for the reason {@link #isClientFunctionAllowed} gives. Stricter than that path in one
+     * way, on purpose - a column a read may test for equality (a link token) is refused here too, as no client
+     * picks the row it writes by one.
+     */
+    public static boolean isConditionRefused(String sqlTableName, String sqlColumnName) {
+        return dev.webfx.stack.db.query.ClientReadDenyList.isTableDenied(sqlTableName)
+               || dev.webfx.stack.db.query.ClientReadDenyList.isColumnDenied(sqlTableName, sqlColumnName)
+               || dev.webfx.stack.db.query.ClientReadDenyList.isStaffOnlyColumn(sqlTableName, sqlColumnName)
+                  && !dev.webfx.stack.db.query.ClientReadDenyList.isStaffCaller();
+    }
+
+    /** The server's log line for a write refused over what it computes. The entity and the reason, never a value. */
+    public static void reportRefusedExpression(String entityName, String reason) {
+        dev.webfx.platform.console.Console.log("🛡 Client write on " + entityName + " has " + reason + " — refused");
+    }
 }
