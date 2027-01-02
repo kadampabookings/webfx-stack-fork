@@ -9,11 +9,16 @@ import dev.webfx.stack.orm.domainmodel.DataSourceModel;
 import dev.webfx.stack.orm.domainmodel.DomainClass;
 import dev.webfx.stack.orm.domainmodel.DomainField;
 import dev.webfx.stack.orm.expression.Expression;
+import dev.webfx.stack.orm.expression.terms.And;
+import dev.webfx.stack.orm.expression.terms.Constant;
 import dev.webfx.stack.orm.expression.terms.Delete;
 import dev.webfx.stack.orm.expression.terms.DqlStatement;
 import dev.webfx.stack.orm.expression.terms.Equals;
 import dev.webfx.stack.orm.expression.terms.ExpressionArray;
+import dev.webfx.stack.orm.expression.terms.IdExpression;
+import dev.webfx.stack.orm.expression.terms.In;
 import dev.webfx.stack.orm.expression.terms.Insert;
+import dev.webfx.stack.orm.expression.terms.ParameterReference;
 import dev.webfx.stack.orm.expression.terms.Update;
 
 import java.util.ArrayList;
@@ -31,6 +36,10 @@ import java.util.Map;
  * and on every table once the application has row rules, since those judge the fields a write names and a field
  * this could not read would pass them unseen. No client sends such a statement: the change-set layer writes plain
  * {@code field = value} assignments. A statement that will not parse at all is refused too; it would not have run.
+ *
+ * <p><b>A client sends values, never formulas.</b> Every value a write sets is a literal or a parameter, and its
+ * condition only compares columns of the row it changes with literals or parameters. Clients send nothing else, and
+ * plain values are what the rules on fields and rows can judge. See {@link #computedPartOf}.
  *
  * <p>Parses without the cache, like the read inspector: client writes are driven by user actions, in the tens per
  * second at most, and a parse the translation step repeats is cheaper than a second place for a verdict to go
@@ -89,6 +98,11 @@ final class DqlClientSubmitInspector implements ClientSubmitGuard.Inspector {
             ClientWriteDenyList.reportRefusedFunction(function); // named for the operator; the client is told nothing
             return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.DENIED_REFUSED);
         }
+        String computed = computedPartOf(statement, domainClass);
+        if (computed != null) {
+            ClientWriteDenyList.reportRefusedExpression(domainClass.getName(), computed);
+            return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.DENIED_REFUSED);
+        }
         // A table that is nothing but credentials is closed to every write, deletes included
         if (ClientWriteDenyList.isTableDenied(domainClass.getSqlTableName()))
             return ClientSubmitGuard.Inspection.refused(ClientSubmitGuard.DENIED_REFUSED);
@@ -112,6 +126,15 @@ final class DqlClientSubmitInspector implements ClientSubmitGuard.Inspector {
                 }
             }
         }
+        return ClientSubmitGuard.Inspection.allowedAll(writesOf(statement, domainClass, verb, parameters));
+    }
+
+    /**
+     * What this statement writes, for the row rules. Package-private so the check can hand those rules a write the
+     * reading above refuses first: they hold on their own, and must go on doing so.
+     */
+    static List<ProtectedEntityWriteRegistry.WriteRequest> writesOf(DqlStatement<Object> statement, DomainClass domainClass,
+                                                                    ProtectedEntityWriteRegistry.WriteVerb verb, Object[] parameters) {
         // The same reading of fields, values and target the application's write authorizer is given - once per
         // ROW, because one argument can carry several (see parameterRowsOf).
         List<Object[]> rows = DqlSubmitInterceptorInitializer.parameterRowsOf(parameters);
@@ -129,7 +152,69 @@ final class DqlClientSubmitInspector implements ClientSubmitGuard.Inspector {
                 unbounded,
                 null)); // the batch, if there is one, is attached by ClientSubmitGuard.checkBatch
         }
-        return ClientSubmitGuard.Inspection.allowedAll(writes);
+        return writes;
+    }
+
+    /**
+     * What this write computes or tests beyond plain values, in words for the operator's log, or null when it is only
+     * {@code column = value} assignments and tests. Names the part and never a value.
+     *
+     * <p>An ALLOW-list of shapes: a construct nobody thought of is refused, not passed, and so is an assignment that
+     * is not {@code field = …} at all.
+     * Package-private so the check can tell a write refused for this from one refused for something else.
+     */
+    static String computedPartOf(DqlStatement<Object> statement, DomainClass domainClass) {
+        ExpressionArray<Object> setClause = statement instanceof Update<Object> update ? update.getSetClause()
+            : statement instanceof Insert<Object> insert ? insert.getSetClause() : null;
+        if (setClause != null)
+            for (Expression<?> assignment : setClause.getExpressions())
+                if (!(assignment instanceof Equals<?> equals && equals.getLeft() instanceof DomainField && isPlainValue(equals.getRight())))
+                    return "an assignment that is not a field set to a literal or a parameter";
+        return statement.getWhere() == null ? null : computedConditionOf(statement.getWhere(), domainClass);
+    }
+
+    /**
+     * The same for a condition: a conjunction of {@code column = value} and {@code column in (values)}.
+     *
+     * <p>A test on a column the read path refuses is refused here as well, equality included.
+     */
+    private static String computedConditionOf(Expression<?> condition, DomainClass domainClass) {
+        if (condition instanceof And<?> and) {
+            String left = computedConditionOf(and.getLeft(), domainClass);
+            return left != null ? left : computedConditionOf(and.getRight(), domainClass);
+        }
+        Expression<?> column;
+        if (condition instanceof Equals<?> equals)
+            column = isPlainValue(equals.getRight()) ? equals.getLeft()
+                : isPlainValue(equals.getLeft()) ? equals.getRight() : null;
+        else if (condition instanceof In<?> in)
+            column = isPlainValueList(in.getRight()) ? in.getLeft() : null;
+        else
+            column = null;
+        // Asked first: the model's own "id" field carries an expression (IdExpression), which is not a computed field
+        if (column instanceof IdExpression || column instanceof DomainField idField && "id".equals(idField.getName()))
+            return null;
+        // A column of the row itself: not a path to another table, and not a field the model defines as an expression
+        if (!(column instanceof DomainField field) || field.getExpressionDefinition() != null || field.getExpression() != null)
+            return "a condition that is not a plain test of its own columns";
+        DomainClass fieldClass = field.getDomainClass() != null ? field.getDomainClass() : domainClass;
+        return ClientWriteDenyList.isConditionRefused(fieldClass.getSqlTableName(), field.getSqlColumnName())
+            ? "a condition on a column clients may not read" : null;
+    }
+
+    /** A literal or a parameter. The parser makes {@code ?event.name} one plain parameter; a path kept on one is refused. */
+    private static boolean isPlainValue(Expression<?> expression) {
+        return expression instanceof Constant
+               || expression instanceof ParameterReference<?> parameter && parameter.getRightDot() == null;
+    }
+
+    private static boolean isPlainValueList(Expression<?> expression) {
+        if (!(expression instanceof ExpressionArray<?> array))
+            return isPlainValue(expression);
+        for (Expression<?> element : array.getExpressions())
+            if (!isPlainValue(element))
+                return false;
+        return array.getExpressions().length > 0;
     }
 
 }
